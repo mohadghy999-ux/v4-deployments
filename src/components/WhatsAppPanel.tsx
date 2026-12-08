@@ -62,6 +62,7 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({ students, defaultS
 
   const [pairingPhone, setPairingPhone] = useState(defaultSheikhPhone || '');
   const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedCronUrl, setCopiedCronUrl] = useState(false);
   const [selectedGroupJid, setSelectedGroupJid] = useState('');
   const [selectedGroupName, setSelectedGroupName] = useState('');
   const [dailyEnabled, setDailyEnabled] = useState(true);
@@ -70,9 +71,14 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({ students, defaultS
   const [weeklyEnabled, setWeeklyEnabled] = useState(true);
   const [weeklyDay, setWeeklyDay] = useState(5);
   const [weeklyHour, setWeeklyHour] = useState(18);
-  const [connectionMode, setConnectionMode] = useState<'baileys' | 'webhook' | 'wa_me'>('wa_me');
+  const [connectionMode, setConnectionMode] = useState<'baileys' | 'webhook' | 'wa_me' | 'green_api'>('wa_me');
   const [webhookUrl, setWebhookUrl] = useState('');
   const [webhookToken, setWebhookToken] = useState('');
+  const [greenApiUrl, setGreenApiUrl] = useState('https://api.green-api.com');
+  const [greenApiInstanceId, setGreenApiInstanceId] = useState('');
+  const [greenApiToken, setGreenApiToken] = useState('');
+  const [greenApiQrDataUrl, setGreenApiQrDataUrl] = useState<string | null>(null);
+  const [greenApiState, setGreenApiState] = useState<string | null>(null);
 
   const [previewStudentId, setPreviewStudentId] = useState<string>('');
   const [previewText, setPreviewText] = useState<string | null>(null);
@@ -91,13 +97,17 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({ students, defaultS
     setWeeklyDay(Number(data.settings.weekly_reports_day ?? 5));
     setWeeklyHour(Number(data.settings.weekly_reports_hour ?? 18));
     setConnectionMode(
-      data.settings.connection_mode === 'webhook'
+      data.settings.connection_mode === 'green_api'
+        ? 'green_api'
+        : data.settings.connection_mode === 'webhook'
         ? 'webhook'
         : data.settings.connection_mode === 'wa_me'
         ? 'wa_me'
         : 'baileys'
     );
     setWebhookUrl(data.settings.webhook_url || '');
+    setGreenApiUrl(data.settings.green_api_url || 'https://api.green-api.com');
+    setGreenApiInstanceId(data.settings.green_api_instance_id || '');
   };
 
   const loadStatus = useCallback(async (syncDraft = false) => {
@@ -127,7 +137,7 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({ students, defaultS
     void loadStatus(true);
   }, [loadStatus]);
 
-  // Poll every 3 seconds while waiting for QR scan or pairing code confirmation
+  // Poll every 3 seconds while waiting for QR scan or pairing code confirmation (Baileys)
   useEffect(() => {
     const st = statusData?.runtime.connectionState;
     if (st !== 'connecting' && st !== 'qr_ready' && st !== 'pairing_ready') return;
@@ -136,6 +146,28 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({ students, defaultS
     }, 3000);
     return () => window.clearInterval(timer);
   }, [statusData?.runtime.connectionState, loadStatus]);
+
+  // Poll Green-API instance state while QR code is displayed inside the page
+  useEffect(() => {
+    if (!greenApiQrDataUrl) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await apiRequest<{ ok: boolean; stateInstance: string }>(
+          '/api/admin/whatsapp/green-api/state'
+        );
+        setGreenApiState(res.stateInstance);
+        if (res.stateInstance === 'authorized') {
+          setGreenApiQrDataUrl(null);
+          setNotice('تم مسح الـ QR وربط رقم الواتساب الجديد ببوابة Green-API بنجاح!');
+          await loadStatus(false);
+          onChanged?.();
+        }
+      } catch {
+        // Ignore transient polling error
+      }
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [greenApiQrDataUrl, loadStatus, onChanged]);
 
   const handleStartQr = async () => {
     setActionLoading('qr');
@@ -221,13 +253,189 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({ students, defaultS
     }
   };
 
+  const handleSaveGreenApi = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setActionLoading('green_save');
+    setError(null);
+    setNotice(null);
+    try {
+      const trimmedUrl = greenApiUrl.trim();
+      const trimmedId = greenApiInstanceId.trim();
+      if (!trimmedUrl || !trimmedId || (!greenApiToken.trim() && !statusData?.settings.hasGreenApiToken)) {
+        setError('يرجى إدخال apiUrl و idInstance و apiTokenInstance أولاً.');
+        return;
+      }
+      const res = await apiRequest<WhatsAppStatusPayload & { ok: boolean }>(
+        '/api/admin/whatsapp/settings',
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            connection_mode: 'green_api',
+            green_api_url: trimmedUrl,
+            green_api_instance_id: trimmedId,
+            ...(greenApiToken.trim() ? { green_api_token: greenApiToken.trim() } : {}),
+          }),
+        }
+      );
+      setGreenApiToken('');
+      setConnectionMode('green_api');
+      setStatusData(res);
+      applySettingsDraft(res);
+
+      const stateRes = await apiRequest<{ ok: boolean; stateInstance: string }>(
+        '/api/admin/whatsapp/green-api/state'
+      ).catch(() => null);
+      if (stateRes?.stateInstance) {
+        setGreenApiState(stateRes.stateInstance);
+      }
+
+      setNotice(
+        stateRes?.stateInstance === 'authorized'
+          ? 'تم حفظ بيانات Green-API وتفعيلها — الحالة متصلة وجاهزة للإرسال التلقائي وجلب الجروبات.'
+          : 'تم حفظ بيانات Green-API وتفعيلها. إذا لم يكن الرقم مربوطاً بعد، اضغط «تغيير الرقم / توليد QR جديد» وامسح الرمز.'
+      );
+      onChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر حفظ بيانات Green-API.');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleGreenApiLogoutAndQr = async () => {
+    setActionLoading('green_qr');
+    setError(null);
+    setNotice(null);
+    try {
+      const trimmedUrl = greenApiUrl.trim();
+      const trimmedId = greenApiInstanceId.trim();
+      if (!trimmedUrl || !trimmedId || (!greenApiToken.trim() && !statusData?.settings.hasGreenApiToken)) {
+        setError('يرجى إدخال خانات Green-API الثلاثة (apiUrl و idInstance و apiTokenInstance) أولاً.');
+        return;
+      }
+      const res = await apiRequest<
+        WhatsAppStatusPayload & {
+          ok: boolean;
+          qrCodeDataUrl: string;
+          stateInstance: string;
+        }
+      >('/api/admin/whatsapp/green-api/logout-qr', {
+        method: 'POST',
+        body: JSON.stringify({
+          green_api_url: trimmedUrl,
+          green_api_instance_id: trimmedId,
+          ...(greenApiToken.trim() ? { green_api_token: greenApiToken.trim() } : {}),
+        }),
+      });
+      setGreenApiToken('');
+      setConnectionMode('green_api');
+      setStatusData(res);
+      applySettingsDraft(res);
+      setGreenApiQrDataUrl(res.qrCodeDataUrl);
+      setGreenApiState(res.stateInstance || 'notAuthorized');
+      setNotice('تم تسجيل الخروج وتوليد رمز QR جديد — امسحه الآن من هاتفك الجديد مباشرة داخل الصفحة.');
+      onChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر استدعاء logout وتوليد QR من Green-API.');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleCheckGreenApiState = async () => {
+    setActionLoading('green_state');
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; stateInstance: string }>(
+        '/api/admin/whatsapp/green-api/state'
+      );
+      setGreenApiState(res.stateInstance);
+      if (res.stateInstance === 'authorized') {
+        setGreenApiQrDataUrl(null);
+        setNotice('حالة Green-API: متصل ومفعل (authorized) — جاهز للإرسال وجلب الجروبات.');
+      } else {
+        setNotice(`حالة المنشأة في Green-API حالياً: ${res.stateInstance}`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر فحص حالة Green-API.');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
   const handleRefreshGroups = async () => {
     setActionLoading('groups');
     setError(null);
+    setNotice(null);
     try {
+      if (connectionMode === 'green_api') {
+        const trimmedUrl = greenApiUrl.trim();
+        const trimmedId = greenApiInstanceId.trim();
+        if (!trimmedUrl || !trimmedId || (!greenApiToken.trim() && !statusData?.settings.hasGreenApiToken)) {
+          setError('يرجى إدخال بيانات Green-API (apiUrl و idInstance و apiTokenInstance) أولاً قبل جلب الجروبات.');
+          return;
+        }
+        const savedUrl = (statusData?.settings.green_api_url || '').trim();
+        const savedId = (statusData?.settings.green_api_instance_id || '').trim();
+        if (
+          statusData?.settings.connection_mode !== 'green_api' ||
+          trimmedUrl !== savedUrl ||
+          trimmedId !== savedId ||
+          greenApiToken.trim().length > 0
+        ) {
+          const updated = await apiRequest<WhatsAppStatusPayload & { ok: boolean }>(
+            '/api/admin/whatsapp/settings',
+            {
+              method: 'PATCH',
+              body: JSON.stringify({
+                connection_mode: 'green_api',
+                green_api_url: trimmedUrl,
+                green_api_instance_id: trimmedId,
+                ...(greenApiToken.trim() ? { green_api_token: greenApiToken.trim() } : {}),
+              }),
+            }
+          );
+          setGreenApiToken('');
+          setStatusData(updated);
+          applySettingsDraft(updated);
+        }
+      } else if (connectionMode === 'webhook') {
+        const trimmedUrl = webhookUrl.trim();
+        if (!trimmedUrl) {
+          setError('يرجى إدخال رابط بوابة Webhook أولاً قبل جلب الجروبات.');
+          return;
+        }
+        const savedUrl = (statusData?.settings.webhook_url || '').trim();
+        if (
+          statusData?.settings.connection_mode !== 'webhook' ||
+          trimmedUrl !== savedUrl ||
+          webhookToken.trim().length > 0
+        ) {
+          const updated = await apiRequest<WhatsAppStatusPayload & { ok: boolean }>(
+            '/api/admin/whatsapp/settings',
+            {
+              method: 'PATCH',
+              body: JSON.stringify({
+                connection_mode: 'webhook',
+                webhook_url: trimmedUrl,
+                ...(webhookToken.trim() ? { webhook_token: webhookToken.trim() } : {}),
+              }),
+            }
+          );
+          setWebhookToken('');
+          setStatusData(updated);
+          applySettingsDraft(updated);
+        }
+      }
+
       const res = await apiRequest<{ groups: WhatsAppGroupItem[] }>('/api/admin/whatsapp/groups');
       setGroups(res.groups || []);
-      setNotice(`تم جلب ${res.groups.length} مجموعة واتساب من حساب الشيخ.`);
+      setNotice(
+        res.groups.length > 0
+          ? `تم جلب ${res.groups.length} مجموعة واتساب بنجاح.`
+          : 'لم يتم العثور على جروبات واتساب في الحساب.'
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر جلب المجموعات.');
     } finally {
@@ -293,6 +501,9 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({ students, defaultS
           ...(pairingPhone.trim() ? { sheikh_phone: pairingPhone.trim() } : {}),
           webhook_url: webhookUrl,
           ...(webhookToken.trim() ? { webhook_token: webhookToken.trim() } : {}),
+          green_api_url: greenApiUrl.trim(),
+          green_api_instance_id: greenApiInstanceId.trim(),
+          ...(greenApiToken.trim() ? { green_api_token: greenApiToken.trim() } : {}),
           target_group_jid: selectedGroupJid,
           target_group_name: groupNameToSave,
           daily_absence_enabled: dailyEnabled,
@@ -304,6 +515,7 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({ students, defaultS
         }),
       });
       setWebhookToken('');
+      setGreenApiToken('');
       setStatusData(res);
       applySettingsDraft(res);
       setNotice('تم حفظ إعدادات الواتساب وجدولة التقارير بنجاح.');
@@ -453,6 +665,11 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({ students, defaultS
               className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-extrabold ${
                 isConnected || isWaMeActive
                   ? 'bg-emerald-100 text-emerald-800'
+                  : savedMode === 'green_api' &&
+                    statusData?.settings.green_api_url &&
+                    statusData?.settings.green_api_instance_id &&
+                    statusData?.settings.hasGreenApiToken
+                  ? 'bg-emerald-100 text-emerald-800'
                   : savedMode === 'webhook' && statusData?.settings.webhook_url
                   ? 'bg-sky-100 text-sky-800'
                   : connState === 'qr_ready' || connState === 'pairing_ready' || connState === 'connecting'
@@ -464,6 +681,15 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({ students, defaultS
                 <>
                   <CheckCircle2 className="h-3.5 w-3.5" />
                   وضع الإرسال السريع (wa.me) نشط ومجاني
+                </>
+              ) : savedMode === 'green_api' &&
+                statusData?.settings.green_api_url &&
+                statusData?.settings.green_api_instance_id &&
+                statusData?.settings.hasGreenApiToken ? (
+                <>
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  بوابة Green-API مفعلة
+                  {greenApiState === 'authorized' ? ' (متصلة)' : ''}
                 </>
               ) : isConnected ? (
                 <>
@@ -567,6 +793,184 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({ students, defaultS
             )}
           </div>
         </div>
+      </div>
+
+      {/* Dedicated Green-API Gateway Card (3 inputs + Logout/QR inside page + Cron Info) */}
+      <div className="rounded-3xl border border-sky-200 bg-white p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)] space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="rounded-full bg-[#0096D6] px-3 py-0.5 text-[11px] font-extrabold text-white">
+                بوابة Green-API الرسمية · تعمل على Vercel
+              </span>
+              {savedMode === 'green_api' && (
+                <span className="rounded-full bg-emerald-100 px-3 py-0.5 text-[11px] font-extrabold text-emerald-800">
+                  الوضع المفعل حالياً
+                </span>
+              )}
+              {greenApiState && (
+                <span
+                  className={`rounded-full px-3 py-0.5 text-[11px] font-extrabold ${
+                    greenApiState === 'authorized'
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : 'bg-amber-100 text-amber-800'
+                  }`}
+                >
+                  حالة المنشأة: {greenApiState === 'authorized' ? 'متصلة (authorized)' : greenApiState}
+                </span>
+              )}
+            </div>
+            <h3 className="text-base font-extrabold text-slate-900">
+              إعداد بوابة Green-API وتغيير رقم الواتساب (QR داخل المنصة)
+            </h3>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              أدخل بيانات منشأتك من لوحة Green-API لتشغيل الإرسال التلقائي، جلب جروبات الواتساب، ومسار الجدولة{' '}
+              <span className="font-mono-num" dir="ltr">/api/cron/run</span>، أو اضغط{' '}
+              <strong className="text-slate-900">«تغيير الرقم / توليد QR جديد»</strong> لمسح الرمز من هاتف جديد مباشرة هنا.
+            </p>
+          </div>
+          {statusData?.settings.hasGreenApiToken && (
+            <button
+              type="button"
+              disabled={actionLoading === 'green_state'}
+              onClick={handleCheckGreenApiState}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-bold text-[#0086BA] hover:bg-sky-100 disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${actionLoading === 'green_state' ? 'animate-spin' : ''}`} />
+              فحص حالة الربط
+            </button>
+          )}
+        </div>
+
+        <form onSubmit={handleSaveGreenApi} className="space-y-4">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                رابط الخادم (apiUrl)
+              </label>
+              <input
+                type="url"
+                required
+                dir="ltr"
+                placeholder="https://api.green-api.com"
+                value={greenApiUrl}
+                onChange={(e) => setGreenApiUrl(e.target.value)}
+                className="w-full rounded-xl border border-slate-200 bg-[#F8FAFC] px-3 py-2.5 text-xs font-mono-num focus:border-[#0096D6] focus:bg-white focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                معرّف المنشأة (idInstance)
+              </label>
+              <input
+                type="text"
+                required
+                dir="ltr"
+                placeholder="7103123456"
+                value={greenApiInstanceId}
+                onChange={(e) => setGreenApiInstanceId(e.target.value)}
+                className="w-full rounded-xl border border-slate-200 bg-[#F8FAFC] px-3 py-2.5 text-xs font-mono-num focus:border-[#0096D6] focus:bg-white focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                رمز التوكن (apiTokenInstance)
+              </label>
+              <input
+                type="password"
+                dir="ltr"
+                placeholder={
+                  statusData?.settings.hasGreenApiToken
+                    ? 'التوكن محفوظ (اتركه فارغاً للإبقاء عليه)'
+                    : 'أدخل apiTokenInstance'
+                }
+                value={greenApiToken}
+                onChange={(e) => setGreenApiToken(e.target.value)}
+                className="w-full rounded-xl border border-slate-200 bg-[#F8FAFC] px-3 py-2.5 text-xs font-mono-num focus:border-[#0096D6] focus:bg-white focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="submit"
+              disabled={actionLoading === 'green_save'}
+              className="inline-flex items-center justify-center gap-2 rounded-2xl bg-emerald-700 px-5 py-2.5 text-xs sm:text-sm font-extrabold text-white hover:bg-emerald-800 disabled:opacity-50 cursor-pointer"
+            >
+              {actionLoading === 'green_save' ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <CheckCircle2 className="h-4 w-4" />
+              )}
+              حفظ وتفعيل بوابة Green-API
+            </button>
+
+            <button
+              type="button"
+              disabled={actionLoading === 'green_qr'}
+              onClick={handleGreenApiLogoutAndQr}
+              className="inline-flex items-center justify-center gap-2 rounded-2xl border border-sky-200 bg-[#F0F9FF] px-5 py-2.5 text-xs sm:text-sm font-extrabold text-[#0077A8] hover:bg-[#E1F4FD] disabled:opacity-50 cursor-pointer"
+            >
+              {actionLoading === 'green_qr' ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <QrCode className="h-4 w-4" />
+              )}
+              تغيير الرقم / توليد QR جديد
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const url = `${window.location.origin}/api/cron/run`;
+                navigator.clipboard?.writeText(url).catch(() => undefined);
+                setCopiedCronUrl(true);
+                setTimeout(() => setCopiedCronUrl(false), 2000);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
+            >
+              <Copy className="h-3.5 w-3.5" />
+              {copiedCronUrl ? 'تم نسخ رابط /api/cron/run' : 'نسخ رابط الجدولة /api/cron/run'}
+            </button>
+          </div>
+        </form>
+
+        {greenApiQrDataUrl && (
+          <div className="rounded-2xl border-2 border-emerald-200 bg-emerald-50/40 p-5 flex flex-col items-center justify-center text-center space-y-3">
+            <div className="text-sm font-extrabold text-emerald-950">
+              امسح رمز الـ QR من تطبيق واتساب على الهاتف الجديد
+            </div>
+            <p className="text-xs text-slate-600 max-w-md">
+              افتح واتساب على هاتفك الجديد ← الأجهزة المرتبطة ← ربط جهاز ← وجّه الكاميرا نحو الرمز التالي. سيتم تحديث الحالة تلقائياً فور المسح.
+            </p>
+            <div className="rounded-2xl border border-slate-200 bg-white p-3 shadow-xs">
+              <img
+                src={greenApiQrDataUrl}
+                alt="Green-API WhatsApp QR Code"
+                className="h-60 w-60 rounded-xl object-contain"
+              />
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                disabled={actionLoading === 'green_qr'}
+                onClick={handleGreenApiLogoutAndQr}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                تحديث صورة QR
+              </button>
+              <button
+                type="button"
+                disabled={actionLoading === 'green_state'}
+                onClick={handleCheckGreenApiState}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-800 cursor-pointer"
+              >
+                تحقق من إتمام الربط الآن
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Step 1: Link Sheikh WhatsApp */}
@@ -808,7 +1212,7 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({ students, defaultS
                 <option value="">اختر جروب الشيخ من القائمة...</option>
                 {groups.map((g) => (
                   <option key={g.jid} value={g.jid}>
-                    {g.name} ({g.participantsCount} عضو)
+                    {g.name} {g.participantsCount > 0 ? `(${g.participantsCount} عضو)` : '(جروب واتساب)'}
                   </option>
                 ))}
               </select>
@@ -979,6 +1383,15 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({ students, defaultS
                 />
                 الإرسال السريع المباشر (wa.me — مجاني لـ Vercel)
               </label>
+              <label className="flex items-center gap-1.5 cursor-pointer font-bold text-[#0086BA]">
+                <input
+                  type="radio"
+                  name="waMode"
+                  checked={connectionMode === 'green_api'}
+                  onChange={() => setConnectionMode('green_api')}
+                />
+                بوابة Green-API (إرسال آلي وجدولة عبر السحابة)
+              </label>
               <label className="flex items-center gap-1.5 cursor-pointer">
                 <input
                   type="radio"
@@ -995,15 +1408,24 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({ students, defaultS
                   checked={connectionMode === 'webhook'}
                   onChange={() => setConnectionMode('webhook')}
                 />
-                بوابة HTTP Webhook خارجية
+                بوابة HTTP Webhook خارجية أخرى
               </label>
             </div>
+            {connectionMode === 'green_api' && (
+              <div className="rounded-xl border border-sky-200 bg-sky-50/70 p-3 text-[11px] leading-relaxed text-sky-950 space-y-1">
+                <div className="font-extrabold">الإعداد المفعل: بوابة Green-API</div>
+                <div>
+                  • يتم استخدام بيانات <span className="font-mono-num" dir="ltr">apiUrl / idInstance / apiTokenInstance</span> المدخلة بالأعلى لإرسال تقارير الغياب والتقارير الأسبوعية وجلب الجروبات ومسار{' '}
+                  <span className="font-mono-num" dir="ltr">/api/cron/run</span> تلقائياً.
+                </div>
+              </div>
+            )}
             {connectionMode === 'webhook' && (
-              <div className="space-y-2 pt-1">
+              <div className="space-y-2.5 pt-1">
                 <input
                   type="url"
                   dir="ltr"
-                  placeholder="https://your-whatsapp-gateway.example/send"
+                  placeholder="https://your-gateway.example/sendMessage"
                   value={webhookUrl}
                   onChange={(e) => setWebhookUrl(e.target.value)}
                   className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-mono-num"
@@ -1014,7 +1436,7 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({ students, defaultS
                   placeholder={
                     statusData?.settings.hasWebhookToken
                       ? 'الرمز محفوظ (اتركه فارغاً للإبقاء عليه)'
-                      : 'Bearer Token (اختياري)'
+                      : 'Bearer Token / apiTokenInstance (اختياري)'
                   }
                   value={webhookToken}
                   onChange={(e) => setWebhookToken(e.target.value)}

@@ -41,11 +41,16 @@ import {
   buildWeeklyStudentReport,
   disconnectWhatsApp,
   fetchSheikhWhatsAppGroups,
+  getGreenApiInstanceState,
   getWaMeQuickSendData,
   getWhatsAppStatusPayload,
   isValidWhatsAppPhone,
   logWaMeQuickSend,
+  logoutAndFetchGreenApiQr,
+  normalizeGreenApiInstanceId,
+  normalizeGreenApiUrl,
   normalizeWhatsAppPhone,
+  runScheduledWhatsAppCron,
   sendDailyAbsenceReportToGroup,
   sendGroupSelectionPromptToSheikhWhatsApp,
   sendImmediateDetailedReportToStudent,
@@ -602,6 +607,34 @@ export function registerRoutes(app: Express): void {
       });
     })
   );
+
+  const publicCronHandler = ah(async (req, res) => {
+    const cronSecret = process.env.CRON_SECRET?.trim();
+    if (cronSecret) {
+      const authHeader = String(req.headers.authorization || '').trim();
+      const querySecret = typeof req.query.secret === 'string' ? req.query.secret.trim() : '';
+      const headerSecret = authHeader.toLowerCase().startsWith('bearer ')
+        ? authHeader.slice(7).trim()
+        : '';
+      if (headerSecret !== cronSecret && querySecret !== cronSecret) {
+        res.status(401).json({ ok: false, error: 'Unauthorized cron request.' });
+        return;
+      }
+    }
+
+    const autoAbsence = await runAutoAbsenceJob({ forceRun: false });
+    const whatsapp = await runScheduledWhatsAppCron();
+
+    res.json({
+      ok: true,
+      timestamp: new Date().toISOString(),
+      autoAbsence,
+      whatsapp,
+    });
+  });
+
+  app.get('/api/cron/run', publicCronHandler);
+  app.post('/api/cron/run', publicCronHandler);
 
   // ---------------------------------------------------------------------------
   // AUTHENTICATION: SHEIKH, TEACHER, STUDENT, TEAM
@@ -4916,6 +4949,86 @@ export function registerRoutes(app: Express): void {
   );
 
   app.post(
+    '/api/admin/whatsapp/green-api/logout-qr',
+    authenticate,
+    requireRoles('sheikh', 'team'),
+    ah(async (req, res) => {
+      try {
+        const body = req.body || {};
+        const current = await db.get<Record<string, unknown>>('SELECT * FROM whatsapp_settings WHERE id = 1');
+        if (!current) {
+          res.status(500).json({ error: 'إعدادات الواتساب غير مهيأة.' });
+          return;
+        }
+
+        let nextGreenUrl = typeof body.green_api_url === 'string'
+          ? body.green_api_url.trim()
+          : String(current.green_api_url || '');
+        if (nextGreenUrl) {
+          nextGreenUrl = await normalizeGreenApiUrl(nextGreenUrl);
+        }
+
+        let nextGreenId = typeof body.green_api_instance_id === 'string'
+          ? body.green_api_instance_id.trim()
+          : String(current.green_api_instance_id || '');
+        if (nextGreenId) {
+          nextGreenId = normalizeGreenApiInstanceId(nextGreenId);
+        }
+
+        const nextGreenToken =
+          typeof body.green_api_token === 'string' && body.green_api_token.trim()
+            ? body.green_api_token.trim()
+            : (current.green_api_token as string | null) || null;
+
+        if (!nextGreenUrl || !nextGreenId || !nextGreenToken) {
+          res.status(400).json({
+            error: 'يرجى إدخال بيانات Green-API الثلاثة (apiUrl و idInstance و apiTokenInstance) قبل توليد QR.',
+          });
+          return;
+        }
+
+        await db.run(
+          `UPDATE whatsapp_settings SET
+             connection_mode = 'green_api',
+             green_api_url = ?,
+             green_api_instance_id = ?,
+             green_api_token = ?,
+             updated_at = ?
+           WHERE id = 1`,
+          nextGreenUrl,
+          nextGreenId,
+          nextGreenToken,
+          new Date().toISOString()
+        );
+
+        const qrResult = await logoutAndFetchGreenApiQr();
+        const payload = await getWhatsAppStatusPayload();
+        res.json({ ...qrResult, ...payload });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'تعذر تسجيل الخروج وتوليد رمز QR من Green-API.',
+        });
+      }
+    })
+  );
+
+  app.get(
+    '/api/admin/whatsapp/green-api/state',
+    authenticate,
+    requireRoles('sheikh', 'team'),
+    ah(async (_req, res) => {
+      try {
+        const stateRes = await getGreenApiInstanceState();
+        res.json({ ok: true, ...stateRes });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'تعذر فحص حالة الاتصال عبر Green-API.',
+        });
+      }
+    })
+  );
+
+  app.post(
     '/api/admin/whatsapp/send-group-menu',
     authenticate,
     requireRoles('sheikh', 'team'),
@@ -4944,6 +5057,9 @@ export function registerRoutes(app: Express): void {
       weekly_reports_hour,
       webhook_url,
       webhook_token,
+      green_api_url,
+      green_api_instance_id,
+      green_api_token,
     } = req.body || {};
 
     const current = await db.get<Record<string, unknown>>('SELECT * FROM whatsapp_settings WHERE id = 1');
@@ -4953,7 +5069,9 @@ export function registerRoutes(app: Express): void {
     }
 
     const nextMode =
-      connection_mode === 'webhook'
+      connection_mode === 'green_api'
+        ? 'green_api'
+        : connection_mode === 'webhook'
         ? 'webhook'
         : connection_mode === 'wa_me'
         ? 'wa_me'
@@ -4987,6 +5105,37 @@ export function registerRoutes(app: Express): void {
         ? webhook_token.trim()
         : (current.webhook_token as string | null) || null;
 
+    let nextGreenApiUrl =
+      typeof green_api_url === 'string' ? green_api_url.trim() : String(current.green_api_url || '');
+    if (nextGreenApiUrl) {
+      try {
+        nextGreenApiUrl = await normalizeGreenApiUrl(nextGreenApiUrl);
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'رابط Green-API (apiUrl) غير صالح.' });
+        return;
+      }
+    }
+
+    let nextGreenApiInstanceId =
+      typeof green_api_instance_id === 'string'
+        ? green_api_instance_id.trim()
+        : String(current.green_api_instance_id || '');
+    if (nextGreenApiInstanceId) {
+      try {
+        nextGreenApiInstanceId = normalizeGreenApiInstanceId(nextGreenApiInstanceId);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'معرّف المنشأة (idInstance) غير صالح.',
+        });
+        return;
+      }
+    }
+
+    const nextGreenApiToken =
+      typeof green_api_token === 'string' && green_api_token.trim()
+        ? green_api_token.trim()
+        : (current.green_api_token as string | null) || null;
+
     const hourAbs =
       daily_absence_hour !== undefined ? Math.min(23, Math.max(0, Number(daily_absence_hour) || 8)) : Number(current.daily_absence_hour ?? 8);
     const minAbs =
@@ -5011,6 +5160,9 @@ export function registerRoutes(app: Express): void {
          weekly_reports_hour = ?,
          webhook_url = ?,
          webhook_token = ?,
+         green_api_url = ?,
+         green_api_instance_id = ?,
+         green_api_token = ?,
          updated_at = ?
        WHERE id = 1`,
       nextMode,
@@ -5025,6 +5177,9 @@ export function registerRoutes(app: Express): void {
       hourWeek,
       nextWebhookUrl || null,
       nextWebhookToken,
+      nextGreenApiUrl || null,
+      nextGreenApiInstanceId || null,
+      nextGreenApiToken,
       now
     );
 

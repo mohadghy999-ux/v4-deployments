@@ -30,7 +30,7 @@ function formatCairoTime12Ar(hour24: number, minute = 0): string {
 
 export interface WhatsAppSettingsRow {
   id: number;
-  connection_mode: 'baileys' | 'webhook' | 'wa_me';
+  connection_mode: 'baileys' | 'webhook' | 'wa_me' | 'green_api';
   sheikh_phone: string | null;
   target_group_jid: string | null;
   target_group_name: string | null;
@@ -44,6 +44,9 @@ export interface WhatsAppSettingsRow {
   last_weekly_report_week_key: string | null;
   webhook_url: string | null;
   webhook_token: string | null;
+  green_api_url: string | null;
+  green_api_instance_id: string | null;
+  green_api_token: string | null;
   updated_at: string;
 }
 
@@ -167,6 +170,173 @@ export function phoneToWhatsAppJid(raw: string): string {
     throw new Error('رقم الواتساب غير صالح. يرجى إدخال الرقم مع كود الدولة (مثال: 010... أو 2010...).');
   }
   return `${digits}@s.whatsapp.net`;
+}
+
+export function formatGreenApiChatId(targetJidOrPhone: string, isGroup: boolean): string {
+  const trimmed = targetJidOrPhone.trim();
+  if (isGroup || /@g\.us$/i.test(trimmed)) {
+    if (/@g\.us$/i.test(trimmed)) return trimmed;
+    const bareGroup = trimmed.replace(/[^\d-]/g, '');
+    if (!bareGroup) {
+      throw new Error('معرّف جروب الواتساب غير صالح (مثال: 120363...@g.us).');
+    }
+    return `${bareGroup}@g.us`;
+  }
+  if (/@c\.us$/i.test(trimmed)) {
+    const bare = trimmed.replace(/@c\.us$/i, '');
+    const digits = normalizeWhatsAppPhone(bare);
+    if (!/^\d{10,15}$/.test(digits)) {
+      throw new Error('رقم الواتساب غير صالح.');
+    }
+    return `${digits}@c.us`;
+  }
+  if (/@s\.whatsapp\.net$/i.test(trimmed)) {
+    const bare = trimmed.replace(/@s\.whatsapp\.net$/i, '');
+    const digits = normalizeWhatsAppPhone(bare);
+    if (!/^\d{10,15}$/.test(digits)) {
+      throw new Error('رقم الواتساب غير صالح.');
+    }
+    return `${digits}@c.us`;
+  }
+  const digits = normalizeWhatsAppPhone(trimmed);
+  if (!/^\d{10,15}$/.test(digits)) {
+    throw new Error('رقم الواتساب غير صالح. يرجى إدخال الرقم مع كود الدولة (مثال: 010... أو 2010...).');
+  }
+  return `${digits}@c.us`;
+}
+
+type GreenApiMethodName = 'sendMessage' | 'getChats' | 'logout' | 'qr' | 'getStateInstance';
+
+export function normalizeGreenApiInstanceId(rawId: string): string {
+  const cleaned = normalizeArabicDigits(String(rawId || ''))
+    .trim()
+    .replace(/^waInstance/i, '')
+    .replace(/[^\d]/g, '');
+  if (!/^\d{3,20}$/.test(cleaned)) {
+    throw new Error('معرّف المنشأة (idInstance) غير صالح. يجب أن يتكون من أرقام فقط (مثال: 7103123456).');
+  }
+  return cleaned;
+}
+
+export async function normalizeGreenApiUrl(rawUrl: string): Promise<string> {
+  const safe = await validateWebhookUrl(rawUrl);
+  const parsed = new URL(safe);
+  const cleanPath = parsed.pathname.replace(/\/waInstance\d+.*$/i, '').replace(/\/+$/, '');
+  return `${parsed.origin}${cleanPath}`;
+}
+
+export function hasGreenApiCredentials(settings: WhatsAppSettingsRow): boolean {
+  return Boolean(
+    settings.green_api_url?.trim() &&
+      settings.green_api_instance_id?.trim() &&
+      settings.green_api_token?.trim()
+  );
+}
+
+function resolveGreenApiEndpoint(
+  rawUrl: string,
+  webhookToken: string | null | undefined,
+  methodName: GreenApiMethodName
+): { url: string; isGreenApi: boolean } {
+  const trimmed = rawUrl.trim();
+  const fullMatch = trimmed.match(/^(https?:\/\/[^/]+)\/(waInstance\d+)\/([^/?#]+)\/([^/?#]+)/i);
+  if (fullMatch) {
+    const [, origin, instanceSeg, , pathToken] = fullMatch;
+    return {
+      url: `${origin}/${instanceSeg}/${methodName}/${pathToken}`,
+      isGreenApi: true,
+    };
+  }
+  const methodOnlyMatch = trimmed.match(/^(https?:\/\/[^/]+)\/(waInstance\d+)\/([^/?#]+)\/?$/i);
+  if (methodOnlyMatch) {
+    const [, origin, instanceSeg] = methodOnlyMatch;
+    const token = webhookToken?.trim() || '';
+    if (!token) {
+      throw new Error(
+        'يرجى إدخال رمز المصادقة (apiTokenInstance) في خانة الرمز أو لصق رابط Green-API الكامل المتضمن للرمز.'
+      );
+    }
+    return {
+      url: `${origin}/${instanceSeg}/${methodName}/${token}`,
+      isGreenApi: true,
+    };
+  }
+  const baseMatch = trimmed.match(/^(https?:\/\/[^/]+)\/(waInstance\d+)\/?$/i);
+  if (baseMatch) {
+    const [, origin, instanceSeg] = baseMatch;
+    const token = webhookToken?.trim() || '';
+    if (!token) {
+      throw new Error(
+        'يرجى إدخال رمز المصادقة (apiTokenInstance) في خانة الرمز أو لصق رابط Green-API الكامل المتضمن للرمز.'
+      );
+    }
+    return {
+      url: `${origin}/${instanceSeg}/${methodName}/${token}`,
+      isGreenApi: true,
+    };
+  }
+  if (methodName !== 'sendMessage') {
+    if (/\/sendMessage(?:\/([^/?#]+))?\/?$/i.test(trimmed)) {
+      return {
+        url: trimmed.replace(/\/sendMessage(\/[^/?#]+)?\/?$/i, `/${methodName}$1`),
+        isGreenApi: false,
+      };
+    }
+    throw new Error(
+      'يتطلب هذا الإجراء إعداد بيانات Green-API (apiUrl و idInstance و apiTokenInstance).'
+    );
+  }
+  return {
+    url: trimmed,
+    isGreenApi: false,
+  };
+}
+
+async function resolveGreenApiMethodUrl(
+  settings: WhatsAppSettingsRow,
+  methodName: GreenApiMethodName
+): Promise<{ url: string; isGreenApi: boolean }> {
+  if (settings.connection_mode === 'green_api' || (hasGreenApiCredentials(settings) && !settings.webhook_url)) {
+    const apiUrlRaw = settings.green_api_url?.trim();
+    const idRaw = settings.green_api_instance_id?.trim();
+    const tokenRaw = settings.green_api_token?.trim();
+    if (!apiUrlRaw || !idRaw || !tokenRaw) {
+      throw new Error(
+        'بيانات بوابة Green-API غير مكتملة. يرجى إدخال apiUrl و idInstance و apiTokenInstance وحفظها أولاً.'
+      );
+    }
+    const baseUrl = await normalizeGreenApiUrl(apiUrlRaw);
+    const cleanId = normalizeGreenApiInstanceId(idRaw);
+    const finalUrl = await validateWebhookUrl(
+      `${baseUrl}/waInstance${cleanId}/${methodName}/${encodeURIComponent(tokenRaw)}`
+    );
+    return { url: finalUrl, isGreenApi: true };
+  }
+
+  if (!settings.webhook_url) {
+    throw new Error('لم يتم إعداد رابط بوابة الواتساب (Green-API / Webhook URL).');
+  }
+  const safeUrl = await validateWebhookUrl(settings.webhook_url);
+  const resolved = resolveGreenApiEndpoint(safeUrl, settings.webhook_token, methodName);
+  const finalUrl = await validateWebhookUrl(resolved.url);
+  return { url: finalUrl, isGreenApi: resolved.isGreenApi };
+}
+
+function sanitizeQrDataUrl(rawMessage: unknown): string | null {
+  if (typeof rawMessage !== 'string') return null;
+  const trimmed = rawMessage.trim();
+  if (!trimmed) return null;
+  const dataUriMatch = trimmed.match(/^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (dataUriMatch) {
+    const mimeType = dataUriMatch[1].toLowerCase();
+    const cleanB64 = dataUriMatch[2].replace(/\s+/g, '');
+    return cleanB64.length >= 64 ? `data:image/${mimeType};base64,${cleanB64}` : null;
+  }
+  const cleanB64 = trimmed.replace(/\s+/g, '');
+  if (/^[A-Za-z0-9+/=]{64,}$/.test(cleanB64)) {
+    return `data:image/png;base64,${cleanB64}`;
+  }
+  return null;
 }
 
 export function buildWaMeUrl(phone: string | null | undefined, message: string): string {
@@ -555,8 +725,57 @@ export async function startWhatsAppConnection(options?: {
 }
 
 export async function fetchSheikhWhatsAppGroups(): Promise<WhatsAppGroupItem[]> {
+  const settings = await getWhatsAppSettings();
+  if (settings.connection_mode === 'green_api' || settings.connection_mode === 'webhook') {
+    const resolved = await resolveGreenApiMethodUrl(settings, 'getChats');
+    const headers: Record<string, string> = {};
+    if (!resolved.isGreenApi && settings.webhook_token) {
+      headers.Authorization = `Bearer ${settings.webhook_token}`;
+    }
+
+    const resp = await fetch(resolved.url, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!resp.ok) {
+      const bodyText = await resp.text().catch(() => '');
+      throw new Error(`تعذر جلب الجروبات من Green-API (${resp.status}): ${bodyText.slice(0, 140)}`);
+    }
+
+    const rawJson = (await resp.json().catch(() => null)) as unknown;
+    const chatArray = Array.isArray(rawJson)
+      ? rawJson
+      : rawJson && typeof rawJson === 'object' && Array.isArray((rawJson as { chats?: unknown }).chats)
+      ? ((rawJson as { chats: unknown[] }).chats)
+      : rawJson && typeof rawJson === 'object' && Array.isArray((rawJson as { data?: unknown }).data)
+      ? ((rawJson as { data: unknown[] }).data)
+      : [];
+
+    const list: WhatsAppGroupItem[] = chatArray
+      .filter((item): item is Record<string, unknown> => {
+        if (!item || typeof item !== 'object') return false;
+        const id = (item as { id?: unknown }).id;
+        return typeof id === 'string' && id.endsWith('@g.us');
+      })
+      .map((g) => ({
+        jid: String(g.id),
+        name:
+          (typeof g.name === 'string' && g.name.trim()) ||
+          (typeof g.subject === 'string' && g.subject.trim()) ||
+          String(g.id),
+        participantsCount: Number(
+          g.participantsCount || (Array.isArray(g.participants) ? g.participants.length : 0) || 0
+        ),
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+
+    runtime.groupsCache = list;
+    return list;
+  }
+
   if (!runtime.sock || runtime.connectionState !== 'connected') {
-    throw new Error('حساب واتساب الشيخ غير متصل حالياً. يرجى ربط الواتساب أولاً.');
+    throw new Error('حساب واتساب الشيخ غير متصل حالياً. يرجى ربط الواتساب أولاً أو استخدام بوابة Green-API.');
   }
   const participating = await runtime.sock.groupFetchAllParticipating();
   const list: WhatsAppGroupItem[] = Object.values(participating)
@@ -677,6 +896,9 @@ export async function getWhatsAppStatusPayload() {
       last_weekly_report_week_key: settings.last_weekly_report_week_key,
       webhook_url: settings.webhook_url || '',
       hasWebhookToken: Boolean(settings.webhook_token),
+      green_api_url: settings.green_api_url || 'https://api.green-api.com',
+      green_api_instance_id: settings.green_api_instance_id || '',
+      hasGreenApiToken: Boolean(settings.green_api_token),
       updated_at: settings.updated_at,
     },
     parentStats: {
@@ -684,6 +906,114 @@ export async function getWhatsAppStatusPayload() {
       totalActiveStudents: Number(studentsLinkedRow?.total || 0),
     },
     logs,
+  };
+}
+
+export async function getGreenApiInstanceState(): Promise<{ stateInstance: string }> {
+  const settings = await getWhatsAppSettings();
+  const resolved = await resolveGreenApiMethodUrl(
+    { ...settings, connection_mode: 'green_api' },
+    'getStateInstance'
+  );
+  const resp = await fetch(resolved.url, {
+    method: 'GET',
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!resp.ok) {
+    const bodyText = await resp.text().catch(() => '');
+    throw new Error(`تعذر فحص حالة Green-API (${resp.status}): ${bodyText.slice(0, 140)}`);
+  }
+  const data = (await resp.json().catch(() => null)) as { stateInstance?: unknown } | null;
+  const stateInstance = typeof data?.stateInstance === 'string' ? data.stateInstance : 'unknown';
+  if (stateInstance === 'authorized') {
+    runtime.qrCodeDataUrl = null;
+    runtime.lastError = null;
+  }
+  return { stateInstance };
+}
+
+export async function logoutAndFetchGreenApiQr(): Promise<{
+  ok: boolean;
+  qrCodeDataUrl: string;
+  stateInstance: string;
+}> {
+  const settings = await getWhatsAppSettings();
+  const greenSettings: WhatsAppSettingsRow = { ...settings, connection_mode: 'green_api' };
+  const logoutResolved = await resolveGreenApiMethodUrl(greenSettings, 'logout');
+  const qrResolved = await resolveGreenApiMethodUrl(greenSettings, 'qr');
+
+  const logoutResp = await fetch(logoutResolved.url, {
+    method: 'GET',
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (logoutResp.status === 401 || logoutResp.status === 403 || logoutResp.status === 404) {
+    const bodyText = await logoutResp.text().catch(() => '');
+    throw new Error(`فشل التحقق من بيانات Green-API (${logoutResp.status}): ${bodyText.slice(0, 140)}`);
+  }
+
+  // Allow Green-API a short moment to reset the previous session before generating a fresh QR
+  await new Promise((r) => setTimeout(r, 900));
+
+  let qrDataUrl: string | null = null;
+  let lastQrError = 'لم يتم استلام رمز QR من بوابة Green-API بعد.';
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const qrResp = await fetch(qrResolved.url, {
+      method: 'GET',
+      signal: AbortSignal.timeout(15_000),
+    });
+
+    if (qrResp.status === 401 || qrResp.status === 403 || qrResp.status === 404) {
+      const bodyText = await qrResp.text().catch(() => '');
+      throw new Error(`تعذر طلب QR من Green-API (${qrResp.status}): ${bodyText.slice(0, 140)}`);
+    }
+
+    const qrJson = (await qrResp.json().catch(() => null)) as {
+      type?: unknown;
+      message?: unknown;
+    } | null;
+
+    if (qrJson?.type === 'qrCode') {
+      const sanitized = sanitizeQrDataUrl(qrJson.message);
+      if (sanitized) {
+        qrDataUrl = sanitized;
+        break;
+      }
+      lastQrError = 'صيغة صورة الـ QR المستلمة من Green-API غير صالحة.';
+    } else if (qrJson?.type === 'alreadyLogged') {
+      lastQrError = 'المنشأة لا تزال قيد تسجيل الخروج — يرجى الضغط مرة أخرى بعد ثوانٍ.';
+      await fetch(logoutResolved.url, { method: 'GET', signal: AbortSignal.timeout(10_000) }).catch(() => undefined);
+    } else if (typeof qrJson?.message === 'string' && qrJson.message.trim()) {
+      lastQrError = `استجابة Green-API: ${qrJson.message.trim().slice(0, 140)}`;
+    } else if (!qrResp.ok) {
+      lastQrError = `تعذر توليد QR من Green-API (${qrResp.status}).`;
+    }
+
+    if (attempt < 3) {
+      await new Promise((r) => setTimeout(r, 1200));
+    }
+  }
+
+  if (!qrDataUrl) {
+    throw new Error(lastQrError);
+  }
+
+  runtime.qrCodeDataUrl = qrDataUrl;
+  runtime.lastError = null;
+
+  await logAudit({
+    actorType: 'sheikh',
+    actorLabel: 'بوابة Green-API',
+    action: 'whatsapp_green_api_qr_generated',
+    targetType: 'whatsapp_settings',
+    targetId: 1,
+    details: `تم تنفيذ logout وتوليد QR جديد للمنشأة ${settings.green_api_instance_id || ''}`,
+  });
+
+  return {
+    ok: true,
+    qrCodeDataUrl: qrDataUrl,
+    stateInstance: 'notAuthorized',
   };
 }
 
@@ -720,7 +1050,10 @@ export async function sendWhatsAppMessage(params: {
   studentId?: number | null;
 }): Promise<{ ok: boolean; error?: string }> {
   const settings = await getWhatsAppSettings();
-  const target = params.isGroup
+  const isGatewayMode = settings.connection_mode === 'green_api' || settings.connection_mode === 'webhook';
+  const target = isGatewayMode
+    ? formatGreenApiChatId(params.targetJidOrPhone, params.isGroup)
+    : params.isGroup
     ? params.targetJidOrPhone.trim()
     : phoneToWhatsAppJid(params.targetJidOrPhone);
 
@@ -729,32 +1062,26 @@ export async function sendWhatsAppMessage(params: {
       throw new Error(
         'تم ضبط الواتساب على وضع الإرسال السريع (wa.me). استخدم زر «إرسال واتساب» لفتح التطبيق مباشرة بالرسالة جاهزة.'
       );
-    } else if (settings.connection_mode === 'webhook') {
-      if (!settings.webhook_url) {
-        throw new Error('لم يتم إعداد رابط بوابة الواتساب (Webhook URL).');
-      }
-      const safeUrl = await validateWebhookUrl(settings.webhook_url);
+    } else if (isGatewayMode) {
+      const resolved = await resolveGreenApiMethodUrl(settings, 'sendMessage');
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
       };
-      if (settings.webhook_token) {
+      if (!resolved.isGreenApi && settings.webhook_token) {
         headers.Authorization = `Bearer ${settings.webhook_token}`;
       }
-      const resp = await fetch(safeUrl, {
+      const resp = await fetch(resolved.url, {
         method: 'POST',
         headers,
         body: JSON.stringify({
-          target,
-          isGroup: params.isGroup,
+          chatId: target,
           message: params.message,
-          jobType: params.jobType,
-          timestamp: new Date().toISOString(),
         }),
         signal: AbortSignal.timeout(15_000),
       });
       if (!resp.ok) {
         const bodyText = await resp.text().catch(() => '');
-        throw new Error(`فشل الإرسال عبر البوابة (${resp.status}): ${bodyText.slice(0, 120)}`);
+        throw new Error(`فشل الإرسال عبر البوابة (${resp.status}): ${bodyText.slice(0, 140)}`);
       }
     } else {
       if (!runtime.sock || runtime.connectionState !== 'connected') {
@@ -1632,23 +1959,82 @@ export async function sendWeeklyReportsToParents(options?: {
 let waSchedulerStarted = false;
 let waTickRunning = false;
 
-export async function runDueWhatsAppJobs(): Promise<void> {
-  if (waTickRunning) return;
+export async function runScheduledWhatsAppCron(): Promise<{
+  connectionMode: string;
+  canSend: boolean;
+  cairoTime: string;
+  skippedReason?: string;
+  dailyAbsence: Awaited<ReturnType<typeof sendDailyAbsenceReportToGroup>> | null;
+  weeklyReports: Awaited<ReturnType<typeof sendWeeklyReportsToParents>> | null;
+}> {
+  const cairo = getCairoHourMinute();
+  const cairoTime = `${cairo.dateStr} ${String(cairo.hour).padStart(2, '0')}:${String(cairo.minute).padStart(2, '0')}`;
+  const settings = await getWhatsAppSettings();
+
+  if (waTickRunning) {
+    return {
+      connectionMode: settings.connection_mode,
+      canSend: false,
+      cairoTime,
+      skippedReason: 'يوجد فحص مجدول قيد التنفيذ حالياً.',
+      dailyAbsence: null,
+      weeklyReports: null,
+    };
+  }
+
   waTickRunning = true;
   try {
-    const settings = await getWhatsAppSettings();
-    if (settings.connection_mode === 'wa_me') return;
+    if (settings.connection_mode === 'wa_me') {
+      return {
+        connectionMode: settings.connection_mode,
+        canSend: false,
+        cairoTime,
+        skippedReason: 'الوضع الحالي هو الإرسال السريع (wa.me) ولا يدعم الإرسال التلقائي في الخلفية.',
+        dailyAbsence: null,
+        weeklyReports: null,
+      };
+    }
+
     const canSend =
-      settings.connection_mode === 'webhook'
+      settings.connection_mode === 'green_api'
+        ? hasGreenApiCredentials(settings)
+        : settings.connection_mode === 'webhook'
         ? Boolean(settings.webhook_url)
         : runtime.connectionState === 'connected';
-    if (!canSend) return;
 
-    await sendDailyAbsenceReportToGroup({ force: false }).catch(() => undefined);
-    await sendWeeklyReportsToParents({ force: false }).catch(() => undefined);
+    if (!canSend) {
+      return {
+        connectionMode: settings.connection_mode,
+        canSend: false,
+        cairoTime,
+        skippedReason:
+          settings.connection_mode === 'green_api'
+            ? 'بيانات بوابة Green-API (apiUrl و idInstance و apiTokenInstance) غير مكتملة بعد.'
+            : settings.connection_mode === 'webhook'
+            ? 'رابط بوابة Webhook غير مضاف بعد.'
+            : 'واتساب الشيخ (Baileys) غير متصل حالياً.',
+        dailyAbsence: null,
+        weeklyReports: null,
+      };
+    }
+
+    const dailyAbsence = await sendDailyAbsenceReportToGroup({ force: false });
+    const weeklyReports = await sendWeeklyReportsToParents({ force: false });
+
+    return {
+      connectionMode: settings.connection_mode,
+      canSend: true,
+      cairoTime,
+      dailyAbsence,
+      weeklyReports,
+    };
   } finally {
     waTickRunning = false;
   }
+}
+
+export async function runDueWhatsAppJobs(): Promise<void> {
+  await runScheduledWhatsAppCron().catch(() => undefined);
 }
 
 export function initWhatsAppAutoReconnect(): void {

@@ -210,9 +210,12 @@ export interface WhatsAppGroupItem {
 
 export interface WhatsAppSettings {
   id: number;
-  connection_mode: 'baileys' | 'webhook' | 'wa_me';
+  connection_mode: 'baileys' | 'webhook' | 'wa_me' | 'green_api';
   webhook_url: string;
   hasWebhookToken: boolean;
+  green_api_url: string;
+  green_api_instance_id: string;
+  hasGreenApiToken: boolean;
   sheikh_phone: string | null;
   target_group_jid: string | null;
   target_group_name: string | null;
@@ -270,7 +273,7 @@ export interface WaMeStudentReportItem {
 }
 
 export interface WaMeQuickSendPayload {
-  connectionMode: 'baileys' | 'webhook' | 'wa_me';
+  connectionMode: 'baileys' | 'webhook' | 'wa_me' | 'green_api';
   dailyAbsence: {
     date: string;
     absentCount: number;

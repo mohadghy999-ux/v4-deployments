@@ -1332,6 +1332,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             sheikhWaStatus &&
             sheikhWaStatus.settings.connection_mode !== 'wa_me' &&
             sheikhWaStatus.runtime.connectionState !== 'connected' &&
+            !(
+              sheikhWaStatus.settings.connection_mode === 'green_api' &&
+              sheikhWaStatus.settings.green_api_url &&
+              sheikhWaStatus.settings.green_api_instance_id &&
+              sheikhWaStatus.settings.hasGreenApiToken
+            ) &&
             !(sheikhWaStatus.settings.connection_mode === 'webhook' && sheikhWaStatus.settings.webhook_url) &&
             section !== 'whatsapp' && (
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-200 bg-emerald-50/90 px-4 py-3 text-xs sm:text-sm font-bold text-emerald-950">
@@ -3916,6 +3922,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         sheikhWaStatus &&
         sheikhWaStatus.settings.connection_mode !== 'wa_me' &&
         sheikhWaStatus.runtime.connectionState !== 'connected' &&
+        !(
+          sheikhWaStatus.settings.connection_mode === 'green_api' &&
+          sheikhWaStatus.settings.green_api_url &&
+          sheikhWaStatus.settings.green_api_instance_id &&
+          sheikhWaStatus.settings.hasGreenApiToken
+        ) &&
         !(sheikhWaStatus.settings.connection_mode === 'webhook' && sheikhWaStatus.settings.webhook_url) &&
         section !== 'whatsapp' &&
         !sheikhWaPromptDismissed && (
@@ -3992,13 +4004,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
                     <div>
                       <label className="block text-xs font-bold text-slate-700 mb-1">
-                        رابط بوابة HTTP Webhook
+                        رابط بوابة Green-API / HTTP Webhook
                       </label>
                       <input
                         type="url"
                         required
                         dir="ltr"
-                        placeholder="https://your-whatsapp-gateway.example/send"
+                        placeholder="https://api.green-api.com/waInstance123456/sendMessage/your-token"
                         value={sheikhWebhookUrl}
                         onChange={(e) => setSheikhWebhookUrl(e.target.value)}
                         className="w-full rounded-xl border border-slate-200 bg-[#F8FAFC] px-3.5 py-2 text-xs font-mono-num focus:border-emerald-600 focus:bg-white focus:outline-none"
@@ -4006,7 +4018,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
                     <div>
                       <label className="block text-xs font-bold text-slate-700 mb-1">
-                        رمز المصادقة Bearer Token (اختياري)
+                        رمز المصادقة apiTokenInstance (إذا لم يكن مدمجاً بالرابط)
                       </label>
                       <input
                         type="password"
@@ -4014,7 +4026,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         placeholder={
                           sheikhWaStatus.settings.hasWebhookToken
                             ? 'الرمز محفوظ (اتركه فارغاً للإبقاء عليه)'
-                            : 'Bearer Token'
+                            : 'apiTokenInstance (اختياري)'
                         }
                         value={sheikhWebhookToken}
                         onChange={(e) => setSheikhWebhookToken(e.target.value)}
@@ -4027,7 +4039,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       className="w-full inline-flex items-center justify-center gap-2 rounded-2xl bg-emerald-700 py-3 px-4 text-xs sm:text-sm font-bold text-white shadow-xs hover:bg-emerald-800 disabled:opacity-50 cursor-pointer"
                     >
                       <MessageCircle className="h-4 w-4" />
-                      {sheikhWaQuickLoading ? 'جاري حفظ البوابة...' : 'تفعيل الربط عبر HTTP Webhook الآن'}
+                      {sheikhWaQuickLoading ? 'جاري حفظ البوابة...' : 'تفعيل الربط عبر Green-API / Webhook الآن'}
                     </button>
                   </form>
                 </div>

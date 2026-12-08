@@ -758,6 +758,9 @@ const SQLITE_SCHEMA_SQL = `
     last_weekly_report_week_key TEXT,
     webhook_url TEXT,
     webhook_token TEXT,
+    green_api_url TEXT,
+    green_api_instance_id TEXT,
+    green_api_token TEXT,
     updated_at TEXT NOT NULL
   );
 
@@ -1174,6 +1177,9 @@ const POSTGRES_SCHEMA_SQL = `
     last_weekly_report_week_key TEXT,
     webhook_url TEXT,
     webhook_token TEXT,
+    green_api_url TEXT,
+    green_api_instance_id TEXT,
+    green_api_token TEXT,
     updated_at TEXT NOT NULL
   );
 
@@ -1209,6 +1215,9 @@ export async function initDatabase(): Promise<void> {
       await client.query(`ALTER TABLE student_device_profiles ADD COLUMN IF NOT EXISTS team_linked INTEGER NOT NULL DEFAULT 0;`);
       await client.query(`ALTER TABLE student_device_profiles ADD COLUMN IF NOT EXISTS team_linked_at TEXT;`);
       await client.query(`ALTER TABLE student_device_profiles ADD COLUMN IF NOT EXISTS team_last_switched_at TEXT;`);
+      await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS green_api_url TEXT;`);
+      await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS green_api_instance_id TEXT;`);
+      await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS green_api_token TEXT;`);
       await client.query(`DROP TRIGGER IF EXISTS enforce_max_three_student_accounts ON student_device_accounts;`);
       await client.query(`DROP FUNCTION IF EXISTS check_max_three_student_accounts();`);
 
@@ -1339,6 +1348,16 @@ export async function initDatabase(): Promise<void> {
   }
   if (!deviceProfileCols.some((c) => c.name === 'team_last_switched_at')) {
     await db.exec(`ALTER TABLE student_device_profiles ADD COLUMN team_last_switched_at TEXT;`);
+  }
+  const waCols = await db.all<{ name: string }>(`PRAGMA table_info(whatsapp_settings)`);
+  if (!waCols.some((c) => c.name === 'green_api_url')) {
+    await db.exec(`ALTER TABLE whatsapp_settings ADD COLUMN green_api_url TEXT;`);
+  }
+  if (!waCols.some((c) => c.name === 'green_api_instance_id')) {
+    await db.exec(`ALTER TABLE whatsapp_settings ADD COLUMN green_api_instance_id TEXT;`);
+  }
+  if (!waCols.some((c) => c.name === 'green_api_token')) {
+    await db.exec(`ALTER TABLE whatsapp_settings ADD COLUMN green_api_token TEXT;`);
   }
   const wirdSchema = await db.get<{ sql: string }>(
     `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'student_wirds'`
