@@ -3927,12 +3927,13 @@ export function registerRoutes(app: Express): void {
         'whatsapp_message_logs',
       ];
 
-      const tableCounts = await Promise.all(
-        tables.map(async (t) => ({
-          table: t,
-          count: Number((await db.get<{ c: number }>(`SELECT COUNT(*) as c FROM ${t}`))?.c || 0),
-        }))
-      );
+      const unionSql = tables.map((t) => `SELECT '${t}' AS tbl, COUNT(*) AS c FROM ${t}`).join(' UNION ALL ');
+      const rows = await db.all<{ tbl: string; c: number }>(unionSql);
+      const countsByTable = new Map(rows.map((r) => [r.tbl, Number(r.c || 0)]));
+      const tableCounts = tables.map((t) => ({
+        table: t,
+        count: countsByTable.get(t) ?? 0,
+      }));
 
       const health = await getDatabaseHealthStatus();
 

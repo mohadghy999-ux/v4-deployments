@@ -28,6 +28,10 @@ const PG_URL_PRIORITY_KEYS = [
   'STORAGE_URL',
   'POSTGRES_URL',
   'DATABASE_URL',
+  'VERCEL_POSTGRES_URL',
+  'NEON_DATABASE_URL',
+  'SUPABASE_DB_URL',
+  'POSTGRESQL_URL',
   'STORAGE_POSTGRES_URL',
   'STORAGE_DATABASE_URL',
   'STORAGE_PRISMA_URL',
@@ -149,7 +153,13 @@ function shouldReturnIdOnInsert(sql: string): boolean {
   const trimmed = sql.trimStart();
   if (!/^INSERT\s+INTO\s+/i.test(trimmed)) return false;
   if (/\bRETURNING\b/i.test(sql)) return false;
-  if (/\bINSERT\s+INTO\s+(team_login_attempts|student_device_profiles|internal_auth_keys)\b/i.test(sql)) return false;
+  if (
+    /\bINSERT\s+INTO\s+(team_login_attempts|student_device_profiles|internal_auth_keys|tts_audio_cache|tour_script_cache)\b/i.test(
+      sql
+    )
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -169,9 +179,12 @@ function normalizePgPoolConfig(connStr: string): pg.PoolConfig {
   if (!isLocal && !sslDisabled) {
     try {
       const parsed = new URL(connStr);
-      // Avoid pg-connection-string strict sslmode=verify-full warning/mismatch on managed Postgres pools
+      // Avoid pg-connection-string strict sslmode=verify-full / channel_binding mismatch on managed Postgres poolers (Neon/Supabase/Vercel)
       if (parsed.searchParams.has('sslmode') && parsed.searchParams.get('sslmode') !== 'disable') {
         parsed.searchParams.delete('sslmode');
+      }
+      if (parsed.searchParams.has('channel_binding')) {
+        parsed.searchParams.delete('channel_binding');
       }
       normalizedUrl = parsed.toString();
     } catch {
@@ -183,8 +196,8 @@ function normalizePgPoolConfig(connStr: string): pg.PoolConfig {
     connectionString: normalizedUrl,
     ssl: isLocal || sslDisabled ? false : { rejectUnauthorized: false },
     max: isServerlessRuntime() ? 5 : 8,
-    idleTimeoutMillis: 15_000,
-    connectionTimeoutMillis: 15_000,
+    idleTimeoutMillis: isServerlessRuntime() ? 10_000 : 15_000,
+    connectionTimeoutMillis: 12_000,
     keepAlive: true,
     allowExitOnIdle: isServerlessRuntime(),
   };
@@ -1203,7 +1216,7 @@ export async function initDatabase(): Promise<void> {
   if (isPostgresMode()) {
     const client = await getPgPool().connect();
     try {
-      await client.query('SELECT pg_advisory_lock(928374651)');
+      await client.query('SELECT pg_advisory_lock(928374651)').catch(() => undefined);
       const pgClient = makePgClient(client);
 
       await client.query(POSTGRES_SCHEMA_SQL);
