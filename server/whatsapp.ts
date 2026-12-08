@@ -1,0 +1,1671 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import dns from 'node:dns/promises';
+import net from 'node:net';
+import makeWASocket, {
+  Browsers,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  useMultiFileAuthState,
+  type WASocket,
+} from '@whiskeysockets/baileys';
+import QRCode from 'qrcode';
+import {
+  db,
+  isServerlessRuntime,
+  logAudit,
+  logTechnical,
+  resolveWritableDataDir,
+} from './db.ts';
+import { getCairoDateString, getCairoHourMinute, normalizeArabicDigits } from './security.ts';
+import { broadcastCommunityEvent } from './realtime.ts';
+
+function formatCairoTime12Ar(hour24: number, minute = 0): string {
+  const h24 = ((Math.trunc(Number(hour24)) % 24) + 24) % 24;
+  const m = Math.min(59, Math.max(0, Math.trunc(Number(minute) || 0)));
+  const isPm = h24 >= 12;
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${h12}:${String(m).padStart(2, '0')} ${isPm ? 'مساءً' : 'صباحاً'}`;
+}
+
+export interface WhatsAppSettingsRow {
+  id: number;
+  connection_mode: 'baileys' | 'webhook' | 'wa_me';
+  sheikh_phone: string | null;
+  target_group_jid: string | null;
+  target_group_name: string | null;
+  daily_absence_enabled: number;
+  daily_absence_hour: number;
+  daily_absence_minute: number;
+  last_daily_absence_sent_date: string | null;
+  weekly_reports_enabled: number;
+  weekly_reports_day: number;
+  weekly_reports_hour: number;
+  last_weekly_report_week_key: string | null;
+  webhook_url: string | null;
+  webhook_token: string | null;
+  updated_at: string;
+}
+
+export interface WhatsAppGroupItem {
+  jid: string;
+  name: string;
+  participantsCount: number;
+}
+
+type ConnectionState =
+  | 'disconnected'
+  | 'connecting'
+  | 'qr_ready'
+  | 'pairing_ready'
+  | 'connected';
+
+interface WhatsAppRuntime {
+  sock: WASocket | null;
+  connectionState: ConnectionState;
+  qrCodeDataUrl: string | null;
+  pairingCode: string | null;
+  connectedPhone: string | null;
+  connectedName: string | null;
+  lastError: string | null;
+  manualDisconnect: boolean;
+  reconnectTimer: ReturnType<typeof setTimeout> | null;
+  groupsCache: WhatsAppGroupItem[];
+  pendingGroupMenu: WhatsAppGroupItem[];
+  shouldSendGroupPromptOnConnect: boolean;
+  botSentMessageIds: Set<string>;
+}
+
+const runtime: WhatsAppRuntime = {
+  sock: null,
+  connectionState: 'disconnected',
+  qrCodeDataUrl: null,
+  pairingCode: null,
+  connectedPhone: null,
+  connectedName: null,
+  lastError: null,
+  manualDisconnect: false,
+  reconnectTimer: null,
+  groupsCache: [],
+  pendingGroupMenu: [],
+  shouldSendGroupPromptOnConnect: false,
+  botSentMessageIds: new Set<string>(),
+};
+
+function rememberBotMessageId(id?: string | null): void {
+  if (!id) return;
+  runtime.botSentMessageIds.add(id);
+  if (runtime.botSentMessageIds.size > 200) {
+    const first = runtime.botSentMessageIds.values().next().value;
+    if (first) runtime.botSentMessageIds.delete(first);
+  }
+}
+
+function getSheikhSelfJid(): string | null {
+  if (runtime.connectedPhone) {
+    return `${runtime.connectedPhone}@s.whatsapp.net`;
+  }
+  const raw = runtime.sock?.user?.id || '';
+  const digits = raw.split('@')[0].split(':')[0];
+  return digits ? `${digits}@s.whatsapp.net` : null;
+}
+
+function isSheikhSelfChatJid(remoteJid?: string | null): boolean {
+  if (!remoteJid) return false;
+  const selfJid = getSheikhSelfJid();
+  if (selfJid && remoteJid === selfJid) return true;
+  const bareRemote = remoteJid.split('@')[0].split(':')[0];
+  if (runtime.connectedPhone && bareRemote === runtime.connectedPhone) return true;
+  const rawLid = (runtime.sock?.user as { lid?: string } | undefined)?.lid || '';
+  const bareLid = rawLid.split('@')[0].split(':')[0];
+  if (bareLid && bareRemote === bareLid) return true;
+  return false;
+}
+
+const silentBaileysLogger = {
+  level: 'silent',
+  trace: () => undefined,
+  debug: () => undefined,
+  info: () => undefined,
+  warn: () => undefined,
+  error: () => undefined,
+  fatal: () => undefined,
+  child: () => silentBaileysLogger,
+};
+
+function getWaAuthDir(): string {
+  const dir = path.join(resolveWritableDataDir(), 'wa-auth');
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  return dir;
+}
+
+export function normalizeWhatsAppPhone(raw: string): string {
+  let digits = normalizeArabicDigits(String(raw || '')).replace(/[^\d]/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('00')) {
+    digits = digits.slice(2);
+  }
+  // Common Egypt local mobile format: 010/011/012/015xxxxxxxx -> 2010xxxxxxxx
+  if (/^01[0125]\d{8}$/.test(digits)) {
+    digits = `2${digits}`;
+  } else if (/^1[0125]\d{8}$/.test(digits)) {
+    digits = `20${digits}`;
+  }
+  return digits;
+}
+
+export function isValidWhatsAppPhone(raw: string): boolean {
+  const digits = normalizeWhatsAppPhone(raw);
+  return /^\d{10,15}$/.test(digits);
+}
+
+export function phoneToWhatsAppJid(raw: string): string {
+  const digits = normalizeWhatsAppPhone(raw);
+  if (!/^\d{10,15}$/.test(digits)) {
+    throw new Error('رقم الواتساب غير صالح. يرجى إدخال الرقم مع كود الدولة (مثال: 010... أو 2010...).');
+  }
+  return `${digits}@s.whatsapp.net`;
+}
+
+export function buildWaMeUrl(phone: string | null | undefined, message: string): string {
+  const clean = phone ? normalizeWhatsAppPhone(phone) : '';
+  const encoded = encodeURIComponent(message);
+  if (clean && /^\d{10,15}$/.test(clean)) {
+    return `https://wa.me/${clean}?text=${encoded}`;
+  }
+  return `https://wa.me/?text=${encoded}`;
+}
+
+function isPrivateOrReservedIp(ip: string): boolean {
+  if (!net.isIP(ip)) return true;
+  if (net.isIPv4(ip)) {
+    const parts = ip.split('.').map(Number);
+    if (parts[0] === 10) return true;
+    if (parts[0] === 127) return true;
+    if (parts[0] === 0) return true;
+    if (parts[0] === 169 && parts[1] === 254) return true;
+    if (parts[0] === 192 && parts[1] === 168) return true;
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+    if (parts[0] >= 224) return true;
+    return false;
+  }
+  const lower = ip.toLowerCase();
+  return (
+    lower === '::1' ||
+    lower === '::' ||
+    lower.startsWith('fe80:') ||
+    lower.startsWith('fc') ||
+    lower.startsWith('fd') ||
+    lower.startsWith('::ffff:127.') ||
+    lower.startsWith('::ffff:10.') ||
+    lower.startsWith('::ffff:192.168.')
+  );
+}
+
+export async function validateWebhookUrl(rawUrl: string): Promise<string> {
+  const trimmed = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('رابط بوابة الواتساب (Webhook URL) غير صالح.');
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('يجب أن يبدأ رابط البوابة بـ https:// أو http://');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === 'localhost' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === 'metadata.google.internal'
+  ) {
+    throw new Error('لا يُسمح باستخدام عناوين محلية أو داخلية كرابط بوابة.');
+  }
+  if (net.isIP(host)) {
+    if (isPrivateOrReservedIp(host)) {
+      throw new Error('لا يُسمح بعناوين IP خاصة أو محلية.');
+    }
+  } else {
+    const records = await dns.lookup(host, { all: true }).catch(() => []);
+    if (records.length === 0 || records.some((r) => isPrivateOrReservedIp(r.address))) {
+      throw new Error('تعذر التحقق من عنوان البوابة أو أنه يشير إلى شبكة محلية غير مسموحة.');
+    }
+  }
+  return parsed.toString();
+}
+
+export async function getWhatsAppSettings(): Promise<WhatsAppSettingsRow> {
+  const row = await db.get<WhatsAppSettingsRow>('SELECT * FROM whatsapp_settings WHERE id = 1');
+  if (row) return row;
+  const now = new Date().toISOString();
+  const defaultMode = isServerlessRuntime() ? 'wa_me' : 'baileys';
+  await db.run(
+    `INSERT INTO whatsapp_settings (
+      id, connection_mode, daily_absence_enabled, daily_absence_hour, daily_absence_minute,
+      weekly_reports_enabled, weekly_reports_day, weekly_reports_hour, updated_at
+    ) VALUES (1, ?, 1, 8, 30, 1, 5, 18, ?)`,
+    defaultMode,
+    now
+  );
+  return (await db.get<WhatsAppSettingsRow>('SELECT * FROM whatsapp_settings WHERE id = 1'))!;
+}
+
+async function closeExistingSocket(wipeAuth: boolean): Promise<void> {
+  runtime.manualDisconnect = true;
+  if (runtime.reconnectTimer) {
+    clearTimeout(runtime.reconnectTimer);
+    runtime.reconnectTimer = null;
+  }
+  if (runtime.sock) {
+    try {
+      runtime.sock.ev.removeAllListeners('connection.update');
+      runtime.sock.ev.removeAllListeners('creds.update');
+      runtime.sock.end(undefined);
+    } catch {
+      // Ignore socket close error
+    }
+    runtime.sock = null;
+  }
+  runtime.qrCodeDataUrl = null;
+  runtime.pairingCode = null;
+  runtime.connectedPhone = null;
+  runtime.connectedName = null;
+  runtime.groupsCache = [];
+  runtime.connectionState = 'disconnected';
+  if (wipeAuth) {
+    const authDir = getWaAuthDir();
+    fs.rmSync(authDir, { recursive: true, force: true });
+  }
+}
+
+export async function disconnectWhatsApp(wipeAuth = true): Promise<void> {
+  if (wipeAuth && runtime.sock && runtime.connectionState === 'connected') {
+    await runtime.sock.logout().catch(() => undefined);
+  }
+  await closeExistingSocket(wipeAuth);
+  runtime.lastError = null;
+}
+
+export async function startWhatsAppConnection(options?: {
+  pairingPhone?: string;
+}): Promise<{ state: ConnectionState; qrCodeDataUrl: string | null; pairingCode: string | null }> {
+  if (isServerlessRuntime()) {
+    throw new Error(
+      'الاتصال المباشر عبر Baileys يتطلب خادماً متواصلاً (Node.js) ولا يعمل في الاستضافة السحابية المؤقتة (Serverless). يمكنك استخدام وضع بوابة HTTP Webhook بدلاً منه.'
+    );
+  }
+
+  const pairingPhoneClean = options?.pairingPhone ? normalizeWhatsAppPhone(options.pairingPhone) : '';
+  if (options?.pairingPhone && !/^\d{10,15}$/.test(pairingPhoneClean)) {
+    throw new Error('رقم هاتف الشيخ غير صالح. أدخل الرقم بكود الدولة (مثال: 201012345678 أو 01012345678).');
+  }
+
+  // Wipe previous partial auth if starting a fresh QR or pairing flow while not connected
+  const authDir = getWaAuthDir();
+  if (options?.pairingPhone && runtime.connectionState !== 'connected') {
+    await closeExistingSocket(true);
+  } else {
+    await closeExistingSocket(false);
+  }
+
+  runtime.manualDisconnect = false;
+  runtime.lastError = null;
+  runtime.connectionState = 'connecting';
+  if (options?.pairingPhone || !runtime.sock) {
+    runtime.shouldSendGroupPromptOnConnect = true;
+  }
+
+  const { state, saveCreds } = await useMultiFileAuthState(authDir);
+  const { version } = await fetchLatestBaileysVersion().catch(() => ({
+    version: [2, 3000, 1025190524] as [number, number, number],
+  }));
+
+  const sock = makeWASocket({
+    version,
+    auth: state,
+    logger: silentBaileysLogger as never,
+    browser: Browsers.ubuntu('Dar Al-Quran Platform'),
+    printQRInTerminal: false,
+    syncFullHistory: false,
+    markOnlineOnConnect: false,
+    connectTimeoutMs: 30_000,
+  });
+
+  runtime.sock = sock;
+  sock.ev.on('creds.update', saveCreds);
+
+  let pairingRequested = false;
+
+  sock.ev.on('connection.update', async (update) => {
+    const { connection, lastDisconnect, qr } = update;
+
+    if (qr) {
+      runtime.shouldSendGroupPromptOnConnect = true;
+      if (pairingPhoneClean && !state.creds.registered && !pairingRequested) {
+        pairingRequested = true;
+        try {
+          const code = await sock.requestPairingCode(pairingPhoneClean);
+          runtime.pairingCode = code;
+          runtime.qrCodeDataUrl = null;
+          runtime.connectionState = 'pairing_ready';
+        } catch (err) {
+          runtime.lastError = `تعذر توليد كود الربط: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      } else if (!pairingPhoneClean) {
+        try {
+          runtime.qrCodeDataUrl = await QRCode.toDataURL(qr, { width: 320, margin: 2 });
+          runtime.pairingCode = null;
+          runtime.connectionState = 'qr_ready';
+        } catch {
+          runtime.lastError = 'تعذر إنشاء صورة رمز QR.';
+        }
+      }
+    }
+
+    if (connection === 'open') {
+      runtime.connectionState = 'connected';
+      runtime.qrCodeDataUrl = null;
+      runtime.pairingCode = null;
+      runtime.lastError = null;
+      const rawId = sock.user?.id || '';
+      const phone = rawId.split('@')[0].split(':')[0] || null;
+      runtime.connectedPhone = phone;
+      runtime.connectedName = sock.user?.name || 'واتساب الشيخ';
+
+      await db
+        .run(
+          `UPDATE whatsapp_settings SET sheikh_phone = ?, updated_at = ? WHERE id = 1`,
+          phone,
+          new Date().toISOString()
+        )
+        .catch(() => undefined);
+
+      broadcastCommunityEvent('platform:data_changed', { reason: 'whatsapp_connected', phone });
+
+      const currentSettings = await getWhatsAppSettings().catch(() => null);
+      const shouldPrompt =
+        runtime.shouldSendGroupPromptOnConnect || !currentSettings?.target_group_jid;
+      runtime.shouldSendGroupPromptOnConnect = false;
+
+      // Fetch groups and send interactive group selection message to Sheikh's own WhatsApp
+      fetchSheikhWhatsAppGroups()
+        .then(async (fetchedGroups) => {
+          if (shouldPrompt) {
+            await new Promise((r) => setTimeout(r, 1200));
+            await sendGroupSelectionPromptToSheikhWhatsApp(fetchedGroups).catch(() => undefined);
+          }
+        })
+        .catch(() => []);
+    }
+
+    if (connection === 'close') {
+      const errObj = lastDisconnect?.error as { output?: { statusCode?: number }; message?: string } | undefined;
+      const statusCode = errObj?.output?.statusCode;
+      const loggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
+
+      runtime.sock = null;
+      runtime.connectedPhone = null;
+      runtime.connectedName = null;
+
+      if (loggedOut) {
+        fs.rmSync(getWaAuthDir(), { recursive: true, force: true });
+        runtime.connectionState = 'disconnected';
+        runtime.qrCodeDataUrl = null;
+        runtime.pairingCode = null;
+        runtime.lastError = 'تم تسجيل الخروج من جلسة الواتساب. يرجى مسح QR أو إعادة الربط.';
+      } else if (!runtime.manualDisconnect) {
+        runtime.connectionState = 'disconnected';
+        if (state.creds.registered) {
+          runtime.reconnectTimer = setTimeout(() => {
+            startWhatsAppConnection().catch((e) => {
+              runtime.lastError = e instanceof Error ? e.message : String(e);
+            });
+          }, 5_000);
+        } else {
+          runtime.lastError = 'انتهت مهلة الربط أو انقطع الاتصال. حاول مرة أخرى.';
+        }
+      } else {
+        runtime.connectionState = 'disconnected';
+      }
+    }
+  });
+
+  // Interactive listener on Sheikh's self-chat ("Message Yourself") so he can reply with the group number inside WhatsApp
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (type !== 'notify' || !Array.isArray(messages)) return;
+    for (const msg of messages) {
+      try {
+        const msgId = msg.key?.id;
+        if (!msgId || runtime.botSentMessageIds.has(msgId)) continue;
+        if (!isSheikhSelfChatJid(msg.key?.remoteJid)) continue;
+
+        const rawText =
+          msg.message?.conversation ||
+          msg.message?.extendedTextMessage?.text ||
+          msg.message?.ephemeralMessage?.message?.conversation ||
+          msg.message?.ephemeralMessage?.message?.extendedTextMessage?.text ||
+          '';
+        const trimmed = normalizeArabicDigits(rawText).trim();
+        if (!trimmed) continue;
+
+        const replyTarget = msg.key.remoteJid || getSheikhSelfJid();
+        if (!replyTarget) continue;
+
+        if (/^(تحديث|الجروبات|جروبات|قائمة|القائمة)$/i.test(trimmed)) {
+          await sendGroupSelectionPromptToSheikhWhatsApp(undefined, replyTarget);
+          continue;
+        }
+
+        if (/^\d{1,3}$/.test(trimmed)) {
+          const idx = Number(trimmed);
+          const list =
+            runtime.pendingGroupMenu.length > 0
+              ? runtime.pendingGroupMenu
+              : await fetchSheikhWhatsAppGroups().catch(() => []);
+
+          if (list.length === 0) {
+            const sent = await sock.sendMessage(replyTarget, {
+              text: '⚠️ لا توجد مجموعات واتساب متاحة حالياً في حسابك. أنشئ جروب الطلاب ثم أرسل كلمة *تحديث*.',
+            });
+            rememberBotMessageId(sent?.key?.id);
+            continue;
+          }
+
+          if (idx < 1 || idx > list.length) {
+            const sent = await sock.sendMessage(replyTarget, {
+              text: `⚠️ يرجى إرسال رقم صحيح من *1* إلى *${list.length}* لاختيار جروب الطلاب، أو أرسل *تحديث*.`,
+            });
+            rememberBotMessageId(sent?.key?.id);
+            continue;
+          }
+
+          const chosen = list[idx - 1];
+          const settings = await getWhatsAppSettings();
+          const now = new Date().toISOString();
+          await db.run(
+            `UPDATE whatsapp_settings
+             SET target_group_jid = ?, target_group_name = ?, daily_absence_enabled = 1, updated_at = ?
+             WHERE id = 1`,
+            chosen.jid,
+            chosen.name,
+            now
+          );
+
+          await logAudit({
+            actorType: 'sheikh',
+            actorLabel: 'واتساب الشيخ (اختيار من المحادثة)',
+            action: 'whatsapp_group_selected_via_whatsapp',
+            targetType: 'whatsapp_group',
+            targetId: chosen.jid,
+            details: `تم اختيار الجروب: ${chosen.name} (${chosen.participantsCount} عضو)`,
+          });
+
+          broadcastCommunityEvent('platform:data_changed', {
+            reason: 'whatsapp_group_selected',
+            groupJid: chosen.jid,
+            groupName: chosen.name,
+          });
+
+          const time12 = formatCairoTime12Ar(
+            Number(settings.daily_absence_hour ?? 8),
+            Number(settings.daily_absence_minute ?? 30)
+          );
+          const sentConfirm = await sock.sendMessage(replyTarget, {
+            text: [
+              `✅ *تم اختيار واعتماد جروب الطلاب بنجاح!*`,
+              ``,
+              `📌 *الجروب المختار:* ${chosen.name}`,
+              `⏰ *موعد إرسال الغياب اليومي التلقائي:* الساعة ${time12} بتوقيت القاهرة.`,
+              `📑 *تقارير الطلاب التفصيلية:* ستصل تلقائياً على أرقام الواتساب التي يسجلها الطلاب.`,
+              ``,
+              `يمكنك تغيير الجروب في أي وقت بإرسال كلمة *تحديث*.`,
+            ].join('\n'),
+          });
+          rememberBotMessageId(sentConfirm?.key?.id);
+        }
+      } catch {
+        // Ignore single message parse error
+      }
+    }
+  });
+
+  // Wait briefly (up to 4.5s) so QR or pairing code is immediately available in the HTTP response if ready
+  const getLiveState = (): ConnectionState => runtime.connectionState;
+  for (let i = 0; i < 18; i++) {
+    const currentState = getLiveState();
+    if (
+      currentState === 'qr_ready' ||
+      currentState === 'pairing_ready' ||
+      currentState === 'connected' ||
+      runtime.lastError
+    ) {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+
+  return {
+    state: runtime.connectionState,
+    qrCodeDataUrl: runtime.qrCodeDataUrl,
+    pairingCode: runtime.pairingCode,
+  };
+}
+
+export async function fetchSheikhWhatsAppGroups(): Promise<WhatsAppGroupItem[]> {
+  if (!runtime.sock || runtime.connectionState !== 'connected') {
+    throw new Error('حساب واتساب الشيخ غير متصل حالياً. يرجى ربط الواتساب أولاً.');
+  }
+  const participating = await runtime.sock.groupFetchAllParticipating();
+  const list: WhatsAppGroupItem[] = Object.values(participating)
+    .map((g) => ({
+      jid: g.id,
+      name: g.subject || g.id,
+      participantsCount: Array.isArray(g.participants) ? g.participants.length : 0,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+  runtime.groupsCache = list;
+  return list;
+}
+
+export async function sendGroupSelectionPromptToSheikhWhatsApp(
+  preloadedGroups?: WhatsAppGroupItem[],
+  explicitTargetJid?: string
+): Promise<{ ok: boolean; groupsCount: number }> {
+  if (!runtime.sock || runtime.connectionState !== 'connected') {
+    throw new Error('حساب واتساب الشيخ غير متصل حالياً.');
+  }
+  const targetJid = explicitTargetJid || getSheikhSelfJid();
+  if (!targetJid) {
+    throw new Error('تعذر تحديد رقم واتساب الشيخ لإرسال قائمة الجروبات.');
+  }
+
+  const groups = preloadedGroups ?? (await fetchSheikhWhatsAppGroups());
+  runtime.pendingGroupMenu = groups;
+
+  const settings = await getWhatsAppSettings();
+  const time12 = formatCairoTime12Ar(
+    Number(settings.daily_absence_hour ?? 8),
+    Number(settings.daily_absence_minute ?? 30)
+  );
+
+  let text: string;
+  if (groups.length === 0) {
+    text = [
+      `🕌 *منصة مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم*`,
+      `✅ *تم ربط واتساب فضيلة الشيخ بالمنصة بنجاح!*`,
+      ``,
+      `⚠️ لم يتم العثور على جروبات واتساب في حسابك حالياً.`,
+      `أنشئ جروب الطلاب على الواتساب ثم أرسل هنا كلمة *تحديث* لتظهر لك القائمة وتختار الجروب.`,
+    ].join('\n');
+  } else {
+    const numberedLines = groups
+      .slice(0, 40)
+      .map((g, index) => `${index + 1}. *${g.name}* (${g.participantsCount} عضو)`);
+
+    text = [
+      `🕌 *منصة مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم*`,
+      `✅ *تم ربط واتساب فضيلة الشيخ بالمنصة بنجاح!*`,
+      ``,
+      `📌 *اختر الآن جروب الطلاب الذي سيُرسل إليه تقرير الغياب يومياً (الساعة ${time12} بتوقيت القاهرة) تلقائياً:*`,
+      `أرسل *رقم الجروب فقط* في هذه المحادثة:`,
+      ``,
+      ...numberedLines,
+      ``,
+      settings.target_group_name
+        ? `ℹ️ الجروب المحدد حالياً: *${settings.target_group_name}* (يمكنك تغييره بإرسال رقم آخر)`
+        : `💡 بمجرد إرسال الرقم سيتم تفعيل الإرسال اليومي التلقائي فوراً.`,
+    ].join('\n');
+  }
+
+  const sent = await runtime.sock.sendMessage(targetJid, { text });
+  rememberBotMessageId(sent?.key?.id);
+
+  await logWhatsAppMessage({
+    jobType: 'manual_test',
+    recipient: targetJid,
+    recipientName: 'واتساب الشيخ (قائمة اختيار الجروب)',
+    messageBody: text,
+    status: 'sent',
+  }).catch(() => undefined);
+
+  return { ok: true, groupsCount: groups.length };
+}
+
+export async function getWhatsAppStatusPayload() {
+  const settings = await getWhatsAppSettings();
+  const logs = await db.all<Record<string, unknown>>(
+    `SELECT id, job_type, recipient, recipient_name, student_id, message_body, status, error_message, sent_at
+     FROM whatsapp_message_logs
+     ORDER BY id DESC
+     LIMIT 60`
+  );
+  const studentsLinkedRow = await db.get<{ linked: number; total: number }>(
+    `SELECT
+      COALESCE(SUM(CASE WHEN parent_whatsapp_linked = 1 AND parent_whatsapp IS NOT NULL AND parent_whatsapp != '' THEN 1 ELSE 0 END), 0) as linked,
+      COUNT(*) as total
+     FROM users
+     WHERE role = 'student' AND status = 'active'`
+  );
+
+  return {
+    runtime: {
+      connectionState: runtime.connectionState,
+      qrCodeDataUrl: runtime.qrCodeDataUrl,
+      pairingCode: runtime.pairingCode,
+      connectedPhone: runtime.connectedPhone,
+      connectedName: runtime.connectedName,
+      lastError: runtime.lastError,
+      serverless: isServerlessRuntime(),
+      groups: runtime.groupsCache,
+    },
+    settings: {
+      id: settings.id,
+      connection_mode: settings.connection_mode,
+      sheikh_phone: settings.sheikh_phone,
+      target_group_jid: settings.target_group_jid,
+      target_group_name: settings.target_group_name,
+      daily_absence_enabled: Boolean(settings.daily_absence_enabled),
+      daily_absence_hour: settings.daily_absence_hour,
+      daily_absence_minute: settings.daily_absence_minute,
+      last_daily_absence_sent_date: settings.last_daily_absence_sent_date,
+      weekly_reports_enabled: Boolean(settings.weekly_reports_enabled),
+      weekly_reports_day: settings.weekly_reports_day,
+      weekly_reports_hour: settings.weekly_reports_hour,
+      last_weekly_report_week_key: settings.last_weekly_report_week_key,
+      webhook_url: settings.webhook_url || '',
+      hasWebhookToken: Boolean(settings.webhook_token),
+      updated_at: settings.updated_at,
+    },
+    parentStats: {
+      linkedStudents: Number(studentsLinkedRow?.linked || 0),
+      totalActiveStudents: Number(studentsLinkedRow?.total || 0),
+    },
+    logs,
+  };
+}
+
+async function logWhatsAppMessage(entry: {
+  jobType: 'daily_absence_group' | 'weekly_parent_report' | 'student_instant_report' | 'manual_test';
+  recipient: string;
+  recipientName?: string | null;
+  studentId?: number | null;
+  messageBody: string;
+  status: 'sent' | 'failed';
+  errorMessage?: string | null;
+}): Promise<void> {
+  await db.run(
+    `INSERT INTO whatsapp_message_logs (
+      job_type, recipient, recipient_name, student_id, message_body, status, error_message, sent_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    entry.jobType,
+    entry.recipient,
+    entry.recipientName ?? null,
+    entry.studentId ?? null,
+    entry.messageBody,
+    entry.status,
+    entry.errorMessage ?? null,
+    new Date().toISOString()
+  );
+}
+
+export async function sendWhatsAppMessage(params: {
+  targetJidOrPhone: string;
+  isGroup: boolean;
+  message: string;
+  jobType: 'daily_absence_group' | 'weekly_parent_report' | 'student_instant_report' | 'manual_test';
+  recipientName?: string | null;
+  studentId?: number | null;
+}): Promise<{ ok: boolean; error?: string }> {
+  const settings = await getWhatsAppSettings();
+  const target = params.isGroup
+    ? params.targetJidOrPhone.trim()
+    : phoneToWhatsAppJid(params.targetJidOrPhone);
+
+  try {
+    if (settings.connection_mode === 'wa_me') {
+      throw new Error(
+        'تم ضبط الواتساب على وضع الإرسال السريع (wa.me). استخدم زر «إرسال واتساب» لفتح التطبيق مباشرة بالرسالة جاهزة.'
+      );
+    } else if (settings.connection_mode === 'webhook') {
+      if (!settings.webhook_url) {
+        throw new Error('لم يتم إعداد رابط بوابة الواتساب (Webhook URL).');
+      }
+      const safeUrl = await validateWebhookUrl(settings.webhook_url);
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (settings.webhook_token) {
+        headers.Authorization = `Bearer ${settings.webhook_token}`;
+      }
+      const resp = await fetch(safeUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          target,
+          isGroup: params.isGroup,
+          message: params.message,
+          jobType: params.jobType,
+          timestamp: new Date().toISOString(),
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!resp.ok) {
+        const bodyText = await resp.text().catch(() => '');
+        throw new Error(`فشل الإرسال عبر البوابة (${resp.status}): ${bodyText.slice(0, 120)}`);
+      }
+    } else {
+      if (!runtime.sock || runtime.connectionState !== 'connected') {
+        throw new Error('واتساب الشيخ غير متصل حالياً. يرجى ربط الحساب أولاً.');
+      }
+      const sent = await runtime.sock.sendMessage(target, { text: params.message });
+      rememberBotMessageId(sent?.key?.id);
+    }
+
+    await logWhatsAppMessage({
+      jobType: params.jobType,
+      recipient: target,
+      recipientName: params.recipientName ?? null,
+      studentId: params.studentId ?? null,
+      messageBody: params.message,
+      status: 'sent',
+    });
+    return { ok: true };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    await logWhatsAppMessage({
+      jobType: params.jobType,
+      recipient: target,
+      recipientName: params.recipientName ?? null,
+      studentId: params.studentId ?? null,
+      messageBody: params.message,
+      status: 'failed',
+      errorMessage: errMsg,
+    });
+    return { ok: false, error: errMsg };
+  }
+}
+
+export async function buildDailyAbsenceReport(settingsOverride?: WhatsAppSettingsRow): Promise<{
+  date: string;
+  absentCount: number;
+  unmarkedCount: number;
+  presentCount: number;
+  excusedCount: number;
+  totalMustAttend: number;
+  holidayTitle: string | null;
+  scheduledTime12: string;
+  absentStudents: Array<{
+    id: number;
+    student_code: string;
+    full_name: string;
+    group_name: string | null;
+    status: 'absent' | 'unmarked';
+  }>;
+  message: string;
+}> {
+  const settings = settingsOverride || (await getWhatsAppSettings());
+  const cairo = getCairoHourMinute();
+  const todayCairo = cairo.dateStr;
+
+  const holiday = await db.get<{ title: string }>(
+    'SELECT title FROM official_holidays WHERE holiday_date = ?',
+    todayCairo
+  );
+
+  const activeStudents = await db.all<{
+    id: number;
+    student_code: string;
+    full_name: string;
+    group_name: string | null;
+  }>(
+    `SELECT u.id, u.student_code, u.full_name, g.name as group_name
+     FROM users u
+     LEFT JOIN groups g ON g.id = u.group_id
+     WHERE u.role = 'student' AND u.status = 'active' AND u.must_attend = 1
+     ORDER BY g.name ASC, u.full_name ASC`
+  );
+
+  const todayAtt = await db.all<{ student_id: number; status: string }>(
+    `SELECT student_id, status FROM attendance_records WHERE attendance_date = ?`,
+    todayCairo
+  );
+  const attMap = new Map<number, string>(todayAtt.map((a) => [a.student_id, a.status]));
+
+  const todayRecs = await db.all<{ student_id: number }>(
+    `SELECT DISTINCT student_id FROM memorization_records WHERE recorded_date = ?`,
+    todayCairo
+  );
+  const recitedSet = new Set(todayRecs.map((r) => r.student_id));
+
+  const absentList: typeof activeStudents = [];
+  const unmarkedList: typeof activeStudents = [];
+  let presentCount = 0;
+  let excusedCount = 0;
+
+  for (const st of activeStudents) {
+    const status = attMap.get(st.id);
+    if (status === 'absent') {
+      absentList.push(st);
+    } else if (status === 'present' || recitedSet.has(st.id)) {
+      presentCount++;
+    } else if (status === 'excused') {
+      excusedCount++;
+    } else {
+      unmarkedList.push(st);
+    }
+  }
+
+  const combinedAbsent = [...absentList, ...unmarkedList];
+  const dayLabel = new Intl.DateTimeFormat('ar-EG', {
+    timeZone: 'Africa/Cairo',
+    weekday: 'long',
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+  }).format(new Date());
+
+  const scheduledTime12 = formatCairoTime12Ar(
+    Number(settings.daily_absence_hour ?? 8),
+    Number(settings.daily_absence_minute ?? 30)
+  );
+  const lines: string[] = [
+    `🕌 *مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم*`,
+    `📋 *تقرير الغياب اليومي (الساعة ${scheduledTime12} بتوقيت القاهرة)*`,
+    `📅 ${dayLabel} (${todayCairo})`,
+    holiday ? `⚠️ ملاحظة: اليوم مسجل كعطلة رسمية (${holiday.title})` : '',
+    ``,
+    `📊 *ملخص الحضور:*`,
+    `• إجمالي الطلاب الملتزمين: ${activeStudents.length}`,
+    `• الحاضرون: ${presentCount}`,
+    `• غياب بعذر: ${excusedCount}`,
+    `• *الغائبون / لم يحضروا حتى الآن: ${combinedAbsent.length}*`,
+    ``,
+  ].filter((l) => l !== '');
+
+  if (combinedAbsent.length === 0) {
+    lines.push('✅ *ما شاء الله! جميع الطلاب حضروا اليوم ولا توجد أي حالات غياب.*');
+  } else {
+    lines.push('📌 *قائمة الطلاب الغائبين اليوم:*');
+    combinedAbsent.forEach((st, idx) => {
+      const tag = attMap.get(st.id) === 'absent' ? 'غائب مسجل' : 'لم يحضر بعد';
+      lines.push(
+        `${idx + 1}. *${st.full_name}* (${st.student_code}) — ${st.group_name || 'بدون حلقة'} [${tag}]`
+      );
+    });
+  }
+
+  return {
+    date: todayCairo,
+    absentCount: absentList.length,
+    unmarkedCount: unmarkedList.length,
+    presentCount,
+    excusedCount,
+    totalMustAttend: activeStudents.length,
+    holidayTitle: holiday?.title || null,
+    scheduledTime12,
+    absentStudents: [
+      ...absentList.map((st) => ({ ...st, status: 'absent' as const })),
+      ...unmarkedList.map((st) => ({ ...st, status: 'unmarked' as const })),
+    ],
+    message: lines.join('\n'),
+  };
+}
+
+export async function sendDailyAbsenceReportToGroup(options?: {
+  force?: boolean;
+  actorLabel?: string;
+}): Promise<{
+  executed: boolean;
+  skippedReason?: string;
+  date: string;
+  absentCount: number;
+  unmarkedCount: number;
+  presentCount: number;
+  message?: string;
+  error?: string;
+}> {
+  const settings = await getWhatsAppSettings();
+  const cairo = getCairoHourMinute();
+  const todayCairo = cairo.dateStr;
+
+  if (!options?.force) {
+    if (!settings.daily_absence_enabled) {
+      return {
+        executed: false,
+        skippedReason: 'إرسال تقرير الغياب اليومي معطل.',
+        date: todayCairo,
+        absentCount: 0,
+        unmarkedCount: 0,
+        presentCount: 0,
+      };
+    }
+    if (!settings.target_group_jid) {
+      return {
+        executed: false,
+        skippedReason: 'لم يتم تحديد جروب الشيخ على الواتساب.',
+        date: todayCairo,
+        absentCount: 0,
+        unmarkedCount: 0,
+        presentCount: 0,
+      };
+    }
+    const targetHour = Number(settings.daily_absence_hour ?? 8);
+    const targetMinute = Number(settings.daily_absence_minute ?? 30);
+    if (cairo.hour < targetHour || (cairo.hour === targetHour && cairo.minute < targetMinute)) {
+      return {
+        executed: false,
+        skippedReason: `لم يحن موعد الإرسال (${formatCairoTime12Ar(targetHour, targetMinute)} بتوقيت القاهرة)`,
+        date: todayCairo,
+        absentCount: 0,
+        unmarkedCount: 0,
+        presentCount: 0,
+      };
+    }
+    if (settings.last_daily_absence_sent_date === todayCairo) {
+      return {
+        executed: false,
+        skippedReason: 'تم إرسال تقرير الغياب لهذا اليوم مسبقاً.',
+        date: todayCairo,
+        absentCount: 0,
+        unmarkedCount: 0,
+        presentCount: 0,
+      };
+    }
+  }
+
+  if (!settings.target_group_jid) {
+    return {
+      executed: false,
+      skippedReason: 'يرجى اختيار جروب الشيخ المستهدف على الواتساب أولاً.',
+      date: todayCairo,
+      absentCount: 0,
+      unmarkedCount: 0,
+      presentCount: 0,
+    };
+  }
+
+  const report = await buildDailyAbsenceReport(settings);
+  if (report.holidayTitle && !options?.force) {
+    await db.run(
+      'UPDATE whatsapp_settings SET last_daily_absence_sent_date = ?, updated_at = ? WHERE id = 1',
+      todayCairo,
+      new Date().toISOString()
+    );
+    return {
+      executed: false,
+      skippedReason: `اليوم عطلة رسمية: ${report.holidayTitle}`,
+      date: todayCairo,
+      absentCount: 0,
+      unmarkedCount: 0,
+      presentCount: 0,
+    };
+  }
+
+  const sendRes = await sendWhatsAppMessage({
+    targetJidOrPhone: settings.target_group_jid,
+    isGroup: true,
+    message: report.message,
+    jobType: 'daily_absence_group',
+    recipientName: settings.target_group_name || 'جروب الشيخ',
+  });
+
+  if (sendRes.ok && !options?.force) {
+    await db.run(
+      'UPDATE whatsapp_settings SET last_daily_absence_sent_date = ?, updated_at = ? WHERE id = 1',
+      todayCairo,
+      new Date().toISOString()
+    );
+  }
+
+  if (sendRes.ok) {
+    await logAudit({
+      actorType: options?.force ? 'sheikh' : 'system',
+      actorLabel: options?.actorLabel || `مجدول الواتساب اليومي (${report.scheduledTime12} بتوقيت القاهرة)`,
+      action: 'whatsapp_daily_absence_sent',
+      targetType: 'whatsapp_group',
+      targetId: settings.target_group_jid,
+      details: `التاريخ: ${todayCairo} | غائبون/لم يحضروا: ${report.absentCount + report.unmarkedCount}`,
+    });
+  } else {
+    await logTechnical('warn', 'whatsapp_daily_absence', 'فشل إرسال تقرير الغياب لجروب الشيخ', sendRes.error);
+  }
+
+  return {
+    executed: sendRes.ok,
+    date: todayCairo,
+    absentCount: report.absentCount,
+    unmarkedCount: report.unmarkedCount,
+    presentCount: report.presentCount,
+    message: report.message,
+    error: sendRes.error,
+  };
+}
+
+function getDateDaysAgoCairo(daysAgo: number): string {
+  const shifted = new Date(Date.now() - daysAgo * 86400_000);
+  return getCairoDateString(shifted);
+}
+
+function getCurrentCairoWeekKey(): string {
+  const todayStr = getCairoDateString();
+  const [y, m, d] = todayStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const dayNum = dt.getUTCDay() || 7;
+  dt.setUTCDate(dt.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(dt.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((dt.getTime() - yearStart.getTime()) / 86400_000 + 1) / 7);
+  return `${dt.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+interface WeeklyReportStudentRow {
+  id: number;
+  full_name: string;
+  student_code: string;
+  phone?: string | null;
+  parent_whatsapp: string | null;
+  parent_relation: string | null;
+  parent_whatsapp_linked: number;
+  group_name: string | null;
+  teacher_name: string | null;
+  is_khatem: number;
+}
+
+function formatWeeklyStudentReportMessage(params: {
+  student: WeeklyReportStudentRow;
+  startDate: string;
+  endDate: string;
+  balance: number;
+  weeklyGained: number;
+  weeklyDeducted: number;
+  attRows: Array<{ status: string }>;
+  memRows: Array<{
+    surah_name: string;
+    pages_count: number;
+    grade: string;
+    recorded_date: string;
+  }>;
+  weeklyWirds: Array<{
+    wird_type: 'madi' | 'lawh';
+    content_title: string;
+    status: string;
+    grade: string | null;
+    target_date: string;
+  }>;
+}): string {
+  const { student, startDate, endDate, balance, weeklyGained, weeklyDeducted, attRows, memRows, weeklyWirds } = params;
+  const presentDays = attRows.filter((a) => a.status === 'present').length;
+  const absentDays = attRows.filter((a) => a.status === 'absent').length;
+  const excusedDays = attRows.filter((a) => a.status === 'excused').length;
+
+  const totalPagesWeek = memRows.reduce((s, r) => s + Number(r.pages_count || 0), 0);
+  const gradedWirds = weeklyWirds.filter((w) => w.status === 'graded');
+  const pendingWirds = weeklyWirds.filter((w) => w.status === 'pending');
+  const repeatWirds = gradedWirds.filter((w) => w.grade === 'إعادة');
+
+  const greetingTitle =
+    student.parent_relation === 'الطالب نفسه'
+      ? `الطالب الفاضل / ${student.full_name}`
+      : student.parent_relation === 'الأم'
+      ? 'الأم الفاضلة / والدة الطالب'
+      : student.parent_relation === 'الأب'
+      ? 'الأب الفاضل / والد الطالب'
+      : 'ولي أمر الطالب الفاضل';
+
+  const latestMadiPending = weeklyWirds.find((w) => w.wird_type === 'madi' && w.status === 'pending');
+  const latestLawhPending = weeklyWirds.find((w) => w.wird_type === 'lawh' && w.status === 'pending');
+
+  const lines: string[] = [
+    `🕌 *مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم*`,
+    `📑 *التقرير التفصيلي لمتابعة الطالب*`,
+    `🗓️ الفترة: من ${startDate} إلى ${endDate}`,
+    ``,
+    `السلام عليكم ورحمة الله وبركاته، ${greetingTitle}:`,
+    `👤 *الطالب:* ${student.full_name} (${student.student_code})`,
+    `📖 *المسار:* ${student.is_khatem ? 'خاتم للقرآن الكريم (ماضي)' : 'حفظ ومراجعة (ماضي ولوح)'}`,
+    `📚 *الحلقة:* ${student.group_name || 'غير محددة'}${student.teacher_name ? ` · المعلم: ${student.teacher_name}` : ''}`,
+    ``,
+    `📅 *ملخص الحضور والانضباط (آخر 7 أيام):*`,
+    `• أيام الحضور: ${presentDays}`,
+    `• أيام الغياب: ${absentDays}`,
+    `• غياب بعذر: ${excusedDays}`,
+    ``,
+    `⭐ *رصيد النقاط والتحفيز:*`,
+    `• الرصيد الإجمالي الحالي: *${balance} نقطة*`,
+    `• النقاط المكتسبة هذا الأسبوع: +${weeklyGained} نقطة`,
+    `• الخصومات هذا الأسبوع: ${weeklyDeducted} نقطة`,
+    ``,
+    `📗 *إنجاز التسميع والأوراد هذا الأسبوع:*`,
+    `• عدد جلسات التسميع المسجلة: ${memRows.length} (إجمالي ${totalPagesWeek.toFixed(1)} وجه/صفحة)`,
+    `• الأوراد المُقيّمة: ${gradedWirds.length} · الأوراد المعلقة: ${pendingWirds.length} · حالات الإعادة: ${repeatWirds.length}`,
+  ];
+
+  if (latestMadiPending || latestLawhPending) {
+    lines.push(``);
+    lines.push(`📌 *الورد المطلوب حالياً:*`);
+    if (latestMadiPending) {
+      lines.push(`• الماضي: ${latestMadiPending.content_title} (${latestMadiPending.target_date})`);
+    }
+    if (latestLawhPending && !student.is_khatem) {
+      lines.push(`• اللوح: ${latestLawhPending.content_title} (${latestLawhPending.target_date})`);
+    }
+  }
+
+  if (gradedWirds.length > 0) {
+    lines.push(``);
+    lines.push(`📝 *أحدث التقييمات:*`);
+    for (const w of gradedWirds.slice(0, 6)) {
+      const typeAr = w.wird_type === 'madi' ? 'الماضي' : 'اللوح';
+      lines.push(`• (${w.target_date}) ${typeAr}: ${w.content_title} — التقييم: *${w.grade || '-'}*`);
+    }
+  } else if (memRows.length > 0) {
+    lines.push(``);
+    lines.push(`📝 *أحدث التسميع:*`);
+    for (const m of memRows.slice(0, 5)) {
+      lines.push(`• (${m.recorded_date}) ${m.surah_name} — ${m.grade}`);
+    }
+  } else {
+    lines.push(`• لم تُسجل درجات تسميع في هذا الأسبوع، نرجو المتابعة والتشجيع في المنزل.`);
+  }
+
+  lines.push(``);
+  lines.push(`نسأل الله أن يبارك في الطالب ويجعله من أهل القرآن وخاصته 🌿`);
+  lines.push(`— إدارة مكتب الشيخ محمد عمارة السعدني`);
+
+  return lines.join('\n');
+}
+
+export async function buildWeeklyStudentReport(studentId: number): Promise<{
+  student: WeeklyReportStudentRow;
+  message: string;
+  waMeUrl: string;
+  targetPhone: string;
+}> {
+  const student = await db.get<WeeklyReportStudentRow>(
+    `SELECT u.id, u.full_name, u.student_code, u.phone, u.parent_whatsapp, u.parent_relation,
+            u.parent_whatsapp_linked, u.is_khatem,
+            g.name as group_name, t.full_name as teacher_name
+     FROM users u
+     LEFT JOIN groups g ON g.id = u.group_id
+     LEFT JOIN users t ON t.id = g.teacher_id
+     WHERE u.id = ? AND u.role = 'student'`,
+    studentId
+  );
+
+  if (!student) {
+    throw new Error('لم يتم العثور على الطالب المطلوب.');
+  }
+
+  const endDate = getCairoDateString();
+  const startDate = getDateDaysAgoCairo(6);
+
+  const balanceRow = await db.get<{ balance: number }>(
+    `SELECT COALESCE(SUM(amount), 0) as balance FROM points_transactions WHERE student_id = ?`,
+    studentId
+  );
+  const weeklyPtsRow = await db.get<{ gained: number; deducted: number }>(
+    `SELECT
+       COALESCE(SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END), 0) as gained,
+       COALESCE(SUM(CASE WHEN amount < 0 THEN ABS(amount) ELSE 0 END), 0) as deducted
+     FROM points_transactions
+     WHERE student_id = ? AND substr(created_at, 1, 10) >= ? AND substr(created_at, 1, 10) <= ?`,
+    studentId,
+    startDate,
+    endDate
+  );
+
+  const attRows = await db.all<{ status: string }>(
+    `SELECT status FROM attendance_records
+     WHERE student_id = ? AND attendance_date >= ? AND attendance_date <= ?`,
+    studentId,
+    startDate,
+    endDate
+  );
+
+  const memRows = await db.all<{
+    surah_name: string;
+    pages_count: number;
+    grade: string;
+    recorded_date: string;
+  }>(
+    `SELECT surah_name, pages_count, grade, recorded_date
+     FROM memorization_records
+     WHERE student_id = ? AND recorded_date >= ? AND recorded_date <= ?
+     ORDER BY recorded_date DESC, id DESC`,
+    studentId,
+    startDate,
+    endDate
+  );
+
+  const weeklyWirds = await db.all<{
+    wird_type: 'madi' | 'lawh';
+    content_title: string;
+    status: string;
+    grade: string | null;
+    target_date: string;
+  }>(
+    `SELECT wird_type, content_title, status, grade, target_date
+     FROM student_wirds
+     WHERE student_id = ? AND target_date >= ? AND target_date <= ?
+     ORDER BY target_date DESC, id DESC`,
+    studentId,
+    startDate,
+    endDate
+  );
+
+  const message = formatWeeklyStudentReportMessage({
+    student,
+    startDate,
+    endDate,
+    balance: Number(balanceRow?.balance || 0),
+    weeklyGained: Number(weeklyPtsRow?.gained || 0),
+    weeklyDeducted: Number(weeklyPtsRow?.deducted || 0),
+    attRows,
+    memRows,
+    weeklyWirds,
+  });
+
+  const targetPhone =
+    student.parent_whatsapp && isValidWhatsAppPhone(student.parent_whatsapp)
+      ? normalizeWhatsAppPhone(student.parent_whatsapp)
+      : student.phone && isValidWhatsAppPhone(student.phone)
+      ? normalizeWhatsAppPhone(student.phone)
+      : '';
+
+  return {
+    student,
+    message,
+    targetPhone,
+    waMeUrl: buildWaMeUrl(targetPhone, message),
+  };
+}
+
+export async function getWaMeQuickSendData() {
+  const settings = await getWhatsAppSettings();
+  const dailyAbsence = await buildDailyAbsenceReport(settings);
+
+  const endDate = getCairoDateString();
+  const startDate = getDateDaysAgoCairo(6);
+
+  const students = await db.all<WeeklyReportStudentRow>(
+    `SELECT u.id, u.full_name, u.student_code, u.phone, u.parent_whatsapp, u.parent_relation,
+            u.parent_whatsapp_linked, u.is_khatem,
+            g.name as group_name, t.full_name as teacher_name
+     FROM users u
+     LEFT JOIN groups g ON g.id = u.group_id
+     LEFT JOIN users t ON t.id = g.teacher_id
+     WHERE u.role = 'student'
+     ORDER BY u.id ASC`
+  );
+
+  const balanceRows = await db.all<{ student_id: number; balance: number }>(
+    `SELECT student_id, COALESCE(SUM(amount), 0) as balance
+     FROM points_transactions
+     GROUP BY student_id`
+  );
+  const balanceMap = new Map<number, number>(balanceRows.map((r) => [r.student_id, Number(r.balance || 0)]));
+
+  const weeklyPtsRows = await db.all<{ student_id: number; gained: number; deducted: number }>(
+    `SELECT student_id,
+       COALESCE(SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END), 0) as gained,
+       COALESCE(SUM(CASE WHEN amount < 0 THEN ABS(amount) ELSE 0 END), 0) as deducted
+     FROM points_transactions
+     WHERE substr(created_at, 1, 10) >= ? AND substr(created_at, 1, 10) <= ?
+     GROUP BY student_id`,
+    startDate,
+    endDate
+  );
+  const weeklyPtsMap = new Map<number, { gained: number; deducted: number }>(
+    weeklyPtsRows.map((r) => [
+      r.student_id,
+      { gained: Number(r.gained || 0), deducted: Number(r.deducted || 0) },
+    ])
+  );
+
+  const attRowsAll = await db.all<{ student_id: number; status: string }>(
+    `SELECT student_id, status FROM attendance_records
+     WHERE attendance_date >= ? AND attendance_date <= ?`,
+    startDate,
+    endDate
+  );
+  const attByStudent = new Map<number, Array<{ status: string }>>();
+  for (const r of attRowsAll) {
+    const arr = attByStudent.get(r.student_id) || [];
+    arr.push({ status: r.status });
+    attByStudent.set(r.student_id, arr);
+  }
+
+  const memRowsAll = await db.all<{
+    student_id: number;
+    surah_name: string;
+    pages_count: number;
+    grade: string;
+    recorded_date: string;
+  }>(
+    `SELECT student_id, surah_name, pages_count, grade, recorded_date
+     FROM memorization_records
+     WHERE recorded_date >= ? AND recorded_date <= ?
+     ORDER BY recorded_date DESC, id DESC`,
+    startDate,
+    endDate
+  );
+  const memByStudent = new Map<number, typeof memRowsAll>();
+  for (const r of memRowsAll) {
+    const arr = memByStudent.get(r.student_id) || [];
+    arr.push(r);
+    memByStudent.set(r.student_id, arr);
+  }
+
+  const wirdRowsAll = await db.all<{
+    student_id: number;
+    wird_type: 'madi' | 'lawh';
+    content_title: string;
+    status: string;
+    grade: string | null;
+    target_date: string;
+  }>(
+    `SELECT student_id, wird_type, content_title, status, grade, target_date
+     FROM student_wirds
+     WHERE target_date >= ? AND target_date <= ?
+     ORDER BY target_date DESC, id DESC`,
+    startDate,
+    endDate
+  );
+  const wirdsByStudent = new Map<number, typeof wirdRowsAll>();
+  for (const r of wirdRowsAll) {
+    const arr = wirdsByStudent.get(r.student_id) || [];
+    arr.push(r);
+    wirdsByStudent.set(r.student_id, arr);
+  }
+
+  const studentReports: Record<
+    number,
+    {
+      studentId: number;
+      studentName: string;
+      studentCode: string;
+      targetPhone: string;
+      phoneSource: 'parent' | 'student' | 'none';
+      parentRelation: string | null;
+      message: string;
+      waMeUrl: string;
+    }
+  > = {};
+
+  for (const st of students) {
+    const pts = weeklyPtsMap.get(st.id) || { gained: 0, deducted: 0 };
+    const message = formatWeeklyStudentReportMessage({
+      student: st,
+      startDate,
+      endDate,
+      balance: balanceMap.get(st.id) || 0,
+      weeklyGained: pts.gained,
+      weeklyDeducted: pts.deducted,
+      attRows: attByStudent.get(st.id) || [],
+      memRows: memByStudent.get(st.id) || [],
+      weeklyWirds: wirdsByStudent.get(st.id) || [],
+    });
+
+    let targetPhone = '';
+    let phoneSource: 'parent' | 'student' | 'none' = 'none';
+    if (st.parent_whatsapp && isValidWhatsAppPhone(st.parent_whatsapp)) {
+      targetPhone = normalizeWhatsAppPhone(st.parent_whatsapp);
+      phoneSource = 'parent';
+    } else if (st.phone && isValidWhatsAppPhone(st.phone)) {
+      targetPhone = normalizeWhatsAppPhone(st.phone);
+      phoneSource = 'student';
+    }
+
+    studentReports[st.id] = {
+      studentId: st.id,
+      studentName: st.full_name,
+      studentCode: st.student_code,
+      targetPhone,
+      phoneSource,
+      parentRelation: st.parent_relation,
+      message,
+      waMeUrl: buildWaMeUrl(targetPhone, message),
+    };
+  }
+
+  return {
+    connectionMode: settings.connection_mode,
+    dailyAbsence: {
+      ...dailyAbsence,
+      waMeUrl: buildWaMeUrl(null, dailyAbsence.message),
+      sheikhSelfWaMeUrl: settings.sheikh_phone
+        ? buildWaMeUrl(settings.sheikh_phone, dailyAbsence.message)
+        : null,
+    },
+    studentReports,
+  };
+}
+
+export async function logWaMeQuickSend(params: {
+  jobType: 'daily_absence_group' | 'weekly_parent_report';
+  recipient: string;
+  recipientName: string;
+  studentId?: number | null;
+  messageBody: string;
+}): Promise<void> {
+  await logWhatsAppMessage({
+    jobType: params.jobType,
+    recipient: params.recipient || 'wa.me (اختيار المحادثة/الجروب)',
+    recipientName: params.recipientName,
+    studentId: params.studentId ?? null,
+    messageBody: params.messageBody,
+    status: 'sent',
+  });
+}
+
+export async function sendImmediateDetailedReportToStudent(studentId: number): Promise<{
+  sent: boolean;
+  error?: string;
+  recipient?: string;
+}> {
+  const { student, message } = await buildWeeklyStudentReport(studentId);
+  if (!student.parent_whatsapp || !isValidWhatsAppPhone(student.parent_whatsapp)) {
+    return { sent: false, error: 'لم يتم تسجيل رقم واتساب صالح للطالب أو ولي الأمر.' };
+  }
+
+  const recipientLabel =
+    student.parent_relation === 'الطالب نفسه'
+      ? student.full_name
+      : `${student.parent_relation || 'ولي أمر'} ${student.full_name}`;
+
+  const res = await sendWhatsAppMessage({
+    targetJidOrPhone: student.parent_whatsapp,
+    isGroup: false,
+    message,
+    jobType: 'student_instant_report',
+    recipientName: recipientLabel,
+    studentId: student.id,
+  });
+
+  return {
+    sent: res.ok,
+    error: res.error,
+    recipient: student.parent_whatsapp,
+  };
+}
+
+export async function sendWeeklyReportsToParents(options?: {
+  force?: boolean;
+  onlyStudentId?: number;
+  actorLabel?: string;
+}): Promise<{
+  executed: boolean;
+  skippedReason?: string;
+  weekKey: string;
+  totalEligible: number;
+  sentCount: number;
+  failedCount: number;
+  skippedNoParent: number;
+  errors: Array<{ studentName: string; error: string }>;
+}> {
+  const settings = await getWhatsAppSettings();
+  const cairo = getCairoHourMinute();
+  const weekKey = getCurrentCairoWeekKey();
+
+  if (!options?.force) {
+    if (!settings.weekly_reports_enabled) {
+      return {
+        executed: false,
+        skippedReason: 'التقارير الأسبوعية لولي الأمر معطلة.',
+        weekKey,
+        totalEligible: 0,
+        sentCount: 0,
+        failedCount: 0,
+        skippedNoParent: 0,
+        errors: [],
+      };
+    }
+    const nowDay = new Date(
+      new Date().toLocaleString('en-US', { timeZone: 'Africa/Cairo' })
+    ).getDay();
+    const targetDay = Number(settings.weekly_reports_day ?? 5);
+    const targetHour = Number(settings.weekly_reports_hour ?? 18);
+    if (nowDay !== targetDay || cairo.hour < targetHour) {
+      return {
+        executed: false,
+        skippedReason: 'لم يحن الموعد الأسبوعي المحدد لإرسال التقارير.',
+        weekKey,
+        totalEligible: 0,
+        sentCount: 0,
+        failedCount: 0,
+        skippedNoParent: 0,
+        errors: [],
+      };
+    }
+    if (settings.last_weekly_report_week_key === weekKey) {
+      return {
+        executed: false,
+        skippedReason: 'تم إرسال تقارير هذا الأسبوع بالفعل.',
+        weekKey,
+        totalEligible: 0,
+        sentCount: 0,
+        failedCount: 0,
+        skippedNoParent: 0,
+        errors: [],
+      };
+    }
+  }
+
+  const students = options?.onlyStudentId
+    ? await db.all<{ id: number; full_name: string; parent_whatsapp: string | null }>(
+        `SELECT id, full_name, parent_whatsapp FROM users WHERE id = ? AND role = 'student'`,
+        options.onlyStudentId
+      )
+    : await db.all<{ id: number; full_name: string; parent_whatsapp: string | null }>(
+        `SELECT id, full_name, parent_whatsapp FROM users WHERE role = 'student' AND status = 'active' ORDER BY id ASC`
+      );
+
+  let sentCount = 0;
+  let failedCount = 0;
+  let skippedNoParent = 0;
+  const errors: Array<{ studentName: string; error: string }> = [];
+
+  for (const st of students) {
+    if (!st.parent_whatsapp || !isValidWhatsAppPhone(st.parent_whatsapp)) {
+      skippedNoParent++;
+      if (options?.onlyStudentId) {
+        errors.push({
+          studentName: st.full_name,
+          error: 'الطالب لم يقم بربط رقم واتساب ولي الأمر (الأب أو الأم) بعد.',
+        });
+      }
+      continue;
+    }
+
+    const { message } = await buildWeeklyStudentReport(st.id);
+    const res = await sendWhatsAppMessage({
+      targetJidOrPhone: st.parent_whatsapp,
+      isGroup: false,
+      message,
+      jobType: 'weekly_parent_report',
+      recipientName: `ولي أمر ${st.full_name}`,
+      studentId: st.id,
+    });
+
+    if (res.ok) {
+      sentCount++;
+    } else {
+      failedCount++;
+      errors.push({ studentName: st.full_name, error: res.error || 'فشل الإرسال' });
+    }
+
+    // Gentle pacing between WhatsApp messages
+    if (students.length > 1) {
+      await new Promise((r) => setTimeout(r, 750));
+    }
+  }
+
+  if (!options?.force && !options?.onlyStudentId && (sentCount > 0 || skippedNoParent === students.length)) {
+    await db.run(
+      'UPDATE whatsapp_settings SET last_weekly_report_week_key = ?, updated_at = ? WHERE id = 1',
+      weekKey,
+      new Date().toISOString()
+    );
+  }
+
+  await logAudit({
+    actorType: options?.force ? 'sheikh' : 'system',
+    actorLabel: options?.actorLabel || 'مجدول التقارير الأسبوعية على الواتساب',
+    action: 'whatsapp_weekly_reports_sent',
+    targetType: 'whatsapp_weekly',
+    details: `الأسبوع: ${weekKey} | تم الإرسال: ${sentCount} | فشل: ${failedCount} | بدون رقم ولي أمر: ${skippedNoParent}`,
+  });
+
+  return {
+    executed: sentCount > 0 || failedCount === 0,
+    weekKey,
+    totalEligible: students.length,
+    sentCount,
+    failedCount,
+    skippedNoParent,
+    errors,
+  };
+}
+
+let waSchedulerStarted = false;
+let waTickRunning = false;
+
+export async function runDueWhatsAppJobs(): Promise<void> {
+  if (waTickRunning) return;
+  waTickRunning = true;
+  try {
+    const settings = await getWhatsAppSettings();
+    if (settings.connection_mode === 'wa_me') return;
+    const canSend =
+      settings.connection_mode === 'webhook'
+        ? Boolean(settings.webhook_url)
+        : runtime.connectionState === 'connected';
+    if (!canSend) return;
+
+    await sendDailyAbsenceReportToGroup({ force: false }).catch(() => undefined);
+    await sendWeeklyReportsToParents({ force: false }).catch(() => undefined);
+  } finally {
+    waTickRunning = false;
+  }
+}
+
+export function initWhatsAppAutoReconnect(): void {
+  if (isServerlessRuntime()) return;
+  const credsPath = path.join(getWaAuthDir(), 'creds.json');
+  if (fs.existsSync(credsPath)) {
+    startWhatsAppConnection().catch((err) => {
+      runtime.lastError = err instanceof Error ? err.message : String(err);
+    });
+  }
+}
+
+export function startWhatsAppScheduler(): void {
+  if (waSchedulerStarted || isServerlessRuntime()) return;
+  waSchedulerStarted = true;
+  initWhatsAppAutoReconnect();
+  setInterval(() => {
+    runDueWhatsAppJobs().catch(() => undefined);
+  }, 30_000);
+}

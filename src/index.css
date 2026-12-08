@@ -1,0 +1,33 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-sans: 'Cairo', system-ui, sans-serif;
+    --font-display: 'Cairo', system-ui, sans-serif;
+    --font-mono: 'IBM Plex Mono', monospace;
+  }
+
+  html, body {
+    font-family: var(--font-sans);
+    direction: rtl;
+    background-color: #F4FAFD;
+  }
+
+  .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-mono-num {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.calm-ambient-bg {
+  background-color: #F6FBFE;
+  background-image:
+    radial-gradient(circle at 85% 12%, rgba(212, 241, 253, 0.75) 0%, rgba(212, 241, 253, 0) 42%),
+    radial-gradient(circle at 18% 82%, rgba(254, 243, 212, 0.7) 0%, rgba(254, 243, 212, 0) 48%),
+    radial-gradient(circle at 55% 58%, rgba(253, 232, 238, 0.45) 0%, rgba(253, 232, 238, 0) 45%);
+}

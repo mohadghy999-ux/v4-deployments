@@ -1,0 +1,8 @@
+{
+  "name": "Remix Remix Remix Remix منصة مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم",
+  "description": "منصة متكاملة لإدارة حلقات تحفيظ القرآن الكريم، الحضور والنقاط، المعلمين والطلاب، الدعم الفني الداخلي، وفريق التطوير.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
