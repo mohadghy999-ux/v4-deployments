@@ -2751,112 +2751,108 @@ export function registerRoutes(app: Express): void {
       const todayCairo = getAcademyDateString();
 
       const nowIso = new Date().toISOString();
-      const students = await db.all<Record<string, unknown>>(
-        `SELECT u.id, u.student_code, u.full_name, u.phone, u.username, u.status,
-                u.age, u.memorization_level, u.is_khatem, u.group_id, u.must_attend, u.created_at,
-                u.parent_whatsapp, u.parent_relation, u.parent_whatsapp_linked,
-                g.name as group_name,
-                COALESCE((SELECT SUM(amount) FROM points_transactions pt WHERE pt.student_id = u.id), 0) as points_balance,
-                (SELECT MAX(us.created_at) FROM user_sessions us WHERE us.user_id = u.id) as last_login_at,
-                (SELECT COUNT(*) FROM user_sessions us WHERE us.user_id = u.id AND us.revoked_at IS NULL AND us.expires_at > ?) as active_session_count
-         FROM users u
-         LEFT JOIN groups g ON g.id = u.group_id
-         WHERE u.role = 'student'
-         ORDER BY u.created_at DESC`,
-        nowIso
-      );
+      const [students, teachers, groups] = await Promise.all([
+        db.all<Record<string, unknown>>(
+          `SELECT u.id, u.student_code, u.full_name, u.phone, u.username, u.status,
+                  u.age, u.memorization_level, u.is_khatem, u.group_id, u.must_attend, u.created_at,
+                  u.parent_whatsapp, u.parent_relation, u.parent_whatsapp_linked,
+                  g.name as group_name,
+                  COALESCE((SELECT SUM(amount) FROM points_transactions pt WHERE pt.student_id = u.id), 0) as points_balance,
+                  (SELECT MAX(us.created_at) FROM user_sessions us WHERE us.user_id = u.id) as last_login_at,
+                  (SELECT COUNT(*) FROM user_sessions us WHERE us.user_id = u.id AND us.revoked_at IS NULL AND us.expires_at > ?) as active_session_count
+           FROM users u
+           LEFT JOIN groups g ON g.id = u.group_id
+           WHERE u.role = 'student'
+           ORDER BY u.created_at DESC`,
+          nowIso
+        ),
+        db.all<Record<string, unknown>>(
+          `SELECT id, full_name, phone, username, status, specialization, experience_years, created_at
+           FROM users WHERE role = 'teacher'
+           ORDER BY created_at DESC`
+        ),
+        db.all(
+          `SELECT g.*, t.full_name as teacher_name,
+            (SELECT COUNT(*) FROM users u WHERE u.group_id = g.id AND u.role = 'student') as student_count
+           FROM groups g
+           LEFT JOIN users t ON t.id = g.teacher_id
+           ORDER BY g.id ASC`
+        ),
+      ]);
 
-      const teachers = await db.all<Record<string, unknown>>(
-        `SELECT id, full_name, phone, username, status, specialization, experience_years, created_at
-         FROM users WHERE role = 'teacher'
-         ORDER BY created_at DESC`
-      );
-
-      const groups = await db.all(
-        `SELECT g.*, t.full_name as teacher_name,
-          (SELECT COUNT(*) FROM users u WHERE u.group_id = g.id AND u.role = 'student') as student_count
-         FROM groups g
-         LEFT JOIN users t ON t.id = g.teacher_id
-         ORDER BY g.id ASC`
-      );
-
-      const todayAbsences = Number(
-        (await db.get<{ c: number }>(`SELECT COUNT(*) as c FROM attendance_records WHERE attendance_date = ? AND status = 'absent'`, todayCairo))?.c || 0
-      );
-
-      const todayAbsenceDeductions = Number(
-        (await db.get<{ s: number }>(
+      const [absRow, absDedRow, ptsAwardRow, ptsDedRow] = await Promise.all([
+        db.get<{ c: number }>(`SELECT COUNT(*) as c FROM attendance_records WHERE attendance_date = ? AND status = 'absent'`, todayCairo),
+        db.get<{ s: number }>(
           `SELECT COALESCE(ABS(SUM(amount)), 0) as s
            FROM points_transactions
            WHERE category = 'absence_deduction' AND attendance_date = ?`,
           todayCairo
-        ))?.s || 0
-      );
-
-      const todayPointsAwarded = Number(
-        (await db.get<{ s: number }>(
+        ),
+        db.get<{ s: number }>(
           `SELECT COALESCE(SUM(amount), 0) as s
            FROM points_transactions
            WHERE amount > 0 AND substr(created_at, 1, 10) = ?`,
           todayCairo
-        ))?.s || 0
-      );
-
-      const todayPointsDeducted = Number(
-        (await db.get<{ s: number }>(
+        ),
+        db.get<{ s: number }>(
           `SELECT COALESCE(ABS(SUM(amount)), 0) as s
            FROM points_transactions
            WHERE amount < 0 AND substr(created_at, 1, 10) = ?`,
           todayCairo
-        ))?.s || 0
-      );
+        ),
+      ]);
 
-      const openSupport = Number(
-        (await db.get<{ c: number }>(`SELECT COUNT(*) as c FROM student_support_conversations WHERE status = 'open'`))?.c || 0
-      );
-      const unreadSupport = Number(
-        (await db.get<{ c: number }>(
+      const todayAbsences = Number(absRow?.c || 0);
+      const todayAbsenceDeductions = Number(absDedRow?.s || 0);
+      const todayPointsAwarded = Number(ptsAwardRow?.s || 0);
+      const todayPointsDeducted = Number(ptsDedRow?.s || 0);
+
+      const [openSupportRow, unreadSupportRow, settings, holidays, rewards] = await Promise.all([
+        db.get<{ c: number }>(`SELECT COUNT(*) as c FROM student_support_conversations WHERE status = 'open'`),
+        db.get<{ c: number }>(
           `SELECT COUNT(*) as c FROM student_support_messages
            WHERE sender_role = 'student' AND is_read_by_team = 0`
-        ))?.c || 0
-      );
+        ),
+        db.get('SELECT * FROM platform_settings WHERE id = 1'),
+        db.all('SELECT * FROM official_holidays ORDER BY holiday_date DESC'),
+        db.all('SELECT * FROM rewards ORDER BY id ASC'),
+      ]);
 
-      const settings = await db.get('SELECT * FROM platform_settings WHERE id = 1');
-      const holidays = await db.all('SELECT * FROM official_holidays ORDER BY holiday_date DESC');
-      const rewards = await db.all('SELECT * FROM rewards ORDER BY id ASC');
-      const rewardRequests = await db.all(
-        `SELECT rr.*, u.full_name as student_name, u.student_code, r.title as reward_title
-         FROM reward_requests rr
-         JOIN users u ON u.id = rr.student_id
-         JOIN rewards r ON r.id = rr.reward_id
-         ORDER BY rr.created_at DESC`
-      );
+      const openSupport = Number(openSupportRow?.c || 0);
+      const unreadSupport = Number(unreadSupportRow?.c || 0);
 
-      const todayAttendance = await db.all(
-        `SELECT ar.*, u.full_name as student_name, u.student_code
-         FROM attendance_records ar
-         JOIN users u ON u.id = ar.student_id
-         WHERE ar.attendance_date = ?
-         ORDER BY ar.updated_at DESC`,
-        todayCairo
-      );
-
-      const recentMemorization = await db.all(
-        `SELECT m.*, u.full_name as student_name, u.student_code, g.name as group_name
-         FROM memorization_records m
-         JOIN users u ON u.id = m.student_id
-         LEFT JOIN groups g ON g.id = m.group_id
-         ORDER BY m.recorded_date DESC, m.id DESC
-         LIMIT 60`
-      );
-
-      const assignments = await db.all(
-        `SELECT a.*, g.name as group_name, u.full_name as student_name
-         FROM assignments a
-         LEFT JOIN groups g ON g.id = a.group_id
-         LEFT JOIN users u ON u.id = a.student_id
-         ORDER BY a.due_date ASC, a.id DESC`
-      );
+      const [rewardRequests, todayAttendance, recentMemorization, assignments] = await Promise.all([
+        db.all(
+          `SELECT rr.*, u.full_name as student_name, u.student_code, r.title as reward_title
+           FROM reward_requests rr
+           JOIN users u ON u.id = rr.student_id
+           JOIN rewards r ON r.id = rr.reward_id
+           ORDER BY rr.created_at DESC`
+        ),
+        db.all(
+          `SELECT ar.*, u.full_name as student_name, u.student_code
+           FROM attendance_records ar
+           JOIN users u ON u.id = ar.student_id
+           WHERE ar.attendance_date = ?
+           ORDER BY ar.updated_at DESC`,
+          todayCairo
+        ),
+        db.all(
+          `SELECT m.*, u.full_name as student_name, u.student_code, g.name as group_name
+           FROM memorization_records m
+           JOIN users u ON u.id = m.student_id
+           LEFT JOIN groups g ON g.id = m.group_id
+           ORDER BY m.recorded_date DESC, m.id DESC
+           LIMIT 60`
+        ),
+        db.all(
+          `SELECT a.*, g.name as group_name, u.full_name as student_name
+           FROM assignments a
+           LEFT JOIN groups g ON g.id = a.group_id
+           LEFT JOIN users u ON u.id = a.student_id
+           ORDER BY a.due_date ASC, a.id DESC`
+        ),
+      ]);
 
       const stats = {
         totalStudents: students.length,
@@ -2875,26 +2871,32 @@ export function registerRoutes(app: Express): void {
 
       const extra: Record<string, unknown> = {};
       if (req.auth!.role === 'team' || req.auth!.role === 'sheikh') {
-        extra.auditLogs = await db.all('SELECT * FROM team_audit_logs ORDER BY created_at DESC LIMIT 100');
-        extra.technicalLogs = await db.all('SELECT * FROM technical_logs ORDER BY created_at DESC LIMIT 80');
-        extra.impersonationLogs = await db.all(
-          `SELECT i.*, u.full_name as student_name, u.student_code
-           FROM account_impersonation_sessions i
-           JOIN users u ON u.id = i.student_id
-           ORDER BY i.started_at DESC LIMIT 40`
-        );
-        extra.absenceLedger = await db.all(
-          `SELECT adt.*, u.full_name as student_name, u.student_code
-           FROM absence_deduction_transactions adt
-           JOIN users u ON u.id = adt.student_id
-           ORDER BY adt.created_at DESC LIMIT 80`
-        );
-        extra.teamAccessInfo = await db.get(
-          `SELECT is_enabled, rotated_at, updated_at FROM team_access_settings WHERE id = 1`
-        );
-        extra.sheikhOwner = await db.get(
-          `SELECT id, full_name, phone, status, created_at FROM users WHERE role = 'sheikh' LIMIT 1`
-        );
+        const [auditLogs, technicalLogs, impersonationLogs, absenceLedger] = await Promise.all([
+          db.all('SELECT * FROM team_audit_logs ORDER BY created_at DESC LIMIT 100'),
+          db.all('SELECT * FROM technical_logs ORDER BY created_at DESC LIMIT 80'),
+          db.all(
+            `SELECT i.*, u.full_name as student_name, u.student_code
+             FROM account_impersonation_sessions i
+             JOIN users u ON u.id = i.student_id
+             ORDER BY i.started_at DESC LIMIT 40`
+          ),
+          db.all(
+            `SELECT adt.*, u.full_name as student_name, u.student_code
+             FROM absence_deduction_transactions adt
+             JOIN users u ON u.id = adt.student_id
+             ORDER BY adt.created_at DESC LIMIT 80`
+          ),
+        ]);
+        const [teamAccessInfo, sheikhOwner] = await Promise.all([
+          db.get(`SELECT is_enabled, rotated_at, updated_at FROM team_access_settings WHERE id = 1`),
+          db.get(`SELECT id, full_name, phone, status, created_at FROM users WHERE role = 'sheikh' LIMIT 1`),
+        ]);
+        extra.auditLogs = auditLogs;
+        extra.technicalLogs = technicalLogs;
+        extra.impersonationLogs = impersonationLogs;
+        extra.absenceLedger = absenceLedger;
+        extra.teamAccessInfo = teamAccessInfo;
+        extra.sheikhOwner = sheikhOwner;
       }
 
       const studentWirds = await db.all(
@@ -5068,6 +5070,14 @@ export function registerRoutes(app: Express): void {
       return;
     }
 
+    const currentMode =
+      current.connection_mode === 'green_api' ||
+      current.connection_mode === 'webhook' ||
+      current.connection_mode === 'wa_me' ||
+      current.connection_mode === 'baileys'
+        ? (current.connection_mode as 'baileys' | 'webhook' | 'wa_me' | 'green_api')
+        : 'baileys';
+
     const nextMode =
       connection_mode === 'green_api'
         ? 'green_api'
@@ -5075,7 +5085,9 @@ export function registerRoutes(app: Express): void {
         ? 'webhook'
         : connection_mode === 'wa_me'
         ? 'wa_me'
-        : 'baileys';
+        : connection_mode === 'baileys'
+        ? 'baileys'
+        : currentMode;
 
     let nextSheikhPhone = (current.sheikh_phone as string | null) || null;
     if (typeof sheikh_phone === 'string') {
@@ -5105,9 +5117,14 @@ export function registerRoutes(app: Express): void {
         ? webhook_token.trim()
         : (current.webhook_token as string | null) || null;
 
+    const rawGreenUrlInput = typeof green_api_url === 'string' ? green_api_url.trim() : undefined;
     let nextGreenApiUrl =
-      typeof green_api_url === 'string' ? green_api_url.trim() : String(current.green_api_url || '');
-    if (nextGreenApiUrl) {
+      rawGreenUrlInput && rawGreenUrlInput.length > 0
+        ? rawGreenUrlInput
+        : rawGreenUrlInput === '' && nextMode === 'green_api'
+        ? ''
+        : String(current.green_api_url || '');
+    if (nextGreenApiUrl && (nextMode === 'green_api' || (rawGreenUrlInput && rawGreenUrlInput.length > 0))) {
       try {
         nextGreenApiUrl = await normalizeGreenApiUrl(nextGreenApiUrl);
       } catch (err) {
@@ -5116,11 +5133,14 @@ export function registerRoutes(app: Express): void {
       }
     }
 
+    const rawGreenIdInput = typeof green_api_instance_id === 'string' ? green_api_instance_id.trim() : undefined;
     let nextGreenApiInstanceId =
-      typeof green_api_instance_id === 'string'
-        ? green_api_instance_id.trim()
+      rawGreenIdInput && rawGreenIdInput.length > 0
+        ? rawGreenIdInput
+        : rawGreenIdInput === '' && nextMode === 'green_api'
+        ? ''
         : String(current.green_api_instance_id || '');
-    if (nextGreenApiInstanceId) {
+    if (nextGreenApiInstanceId && (nextMode === 'green_api' || (rawGreenIdInput && rawGreenIdInput.length > 0))) {
       try {
         nextGreenApiInstanceId = normalizeGreenApiInstanceId(nextGreenApiInstanceId);
       } catch (err) {

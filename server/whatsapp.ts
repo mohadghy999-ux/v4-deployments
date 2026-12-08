@@ -12,6 +12,7 @@ import makeWASocket, {
 import QRCode from 'qrcode';
 import {
   db,
+  isPersistentStorageReady,
   isServerlessRuntime,
   logAudit,
   logTechnical,
@@ -374,6 +375,8 @@ function isPrivateOrReservedIp(ip: string): boolean {
   );
 }
 
+const validatedHostCache = new Map<string, number>();
+
 export async function validateWebhookUrl(rawUrl: string): Promise<string> {
   const trimmed = rawUrl.trim();
   let parsed: URL;
@@ -399,9 +402,16 @@ export async function validateWebhookUrl(rawUrl: string): Promise<string> {
       throw new Error('لا يُسمح بعناوين IP خاصة أو محلية.');
     }
   } else {
-    const records = await dns.lookup(host, { all: true }).catch(() => []);
-    if (records.length === 0 || records.some((r) => isPrivateOrReservedIp(r.address))) {
-      throw new Error('تعذر التحقق من عنوان البوابة أو أنه يشير إلى شبكة محلية غير مسموحة.');
+    const cachedUntil = validatedHostCache.get(host) || 0;
+    if (Date.now() > cachedUntil) {
+      const records = await Promise.race([
+        dns.lookup(host, { all: true }).catch(() => [] as Array<{ address: string }>),
+        new Promise<Array<{ address: string }>>((resolve) => setTimeout(() => resolve([]), 4000)),
+      ]);
+      if (records.length === 0 || records.some((r) => isPrivateOrReservedIp(r.address))) {
+        throw new Error('تعذر التحقق من عنوان البوابة أو أنه يشير إلى شبكة محلية غير مسموحة.');
+      }
+      validatedHostCache.set(host, Date.now() + 60_000);
     }
   }
   return parsed.toString();
@@ -878,6 +888,7 @@ export async function getWhatsAppStatusPayload() {
       connectedName: runtime.connectedName,
       lastError: runtime.lastError,
       serverless: isServerlessRuntime(),
+      persistentStorageReady: isPersistentStorageReady(),
       groups: runtime.groupsCache,
     },
     settings: {
@@ -917,7 +928,7 @@ export async function getGreenApiInstanceState(): Promise<{ stateInstance: strin
   );
   const resp = await fetch(resolved.url, {
     method: 'GET',
-    signal: AbortSignal.timeout(15_000),
+    signal: AbortSignal.timeout(7_000),
   });
   if (!resp.ok) {
     const bodyText = await resp.text().catch(() => '');
@@ -944,7 +955,7 @@ export async function logoutAndFetchGreenApiQr(): Promise<{
 
   const logoutResp = await fetch(logoutResolved.url, {
     method: 'GET',
-    signal: AbortSignal.timeout(15_000),
+    signal: AbortSignal.timeout(8_000),
   });
   if (logoutResp.status === 401 || logoutResp.status === 403 || logoutResp.status === 404) {
     const bodyText = await logoutResp.text().catch(() => '');
@@ -952,15 +963,15 @@ export async function logoutAndFetchGreenApiQr(): Promise<{
   }
 
   // Allow Green-API a short moment to reset the previous session before generating a fresh QR
-  await new Promise((r) => setTimeout(r, 900));
+  await new Promise((r) => setTimeout(r, 600));
 
   let qrDataUrl: string | null = null;
   let lastQrError = 'لم يتم استلام رمز QR من بوابة Green-API بعد.';
 
-  for (let attempt = 0; attempt < 4; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     const qrResp = await fetch(qrResolved.url, {
       method: 'GET',
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(8_000),
     });
 
     if (qrResp.status === 401 || qrResp.status === 403 || qrResp.status === 404) {
@@ -982,15 +993,15 @@ export async function logoutAndFetchGreenApiQr(): Promise<{
       lastQrError = 'صيغة صورة الـ QR المستلمة من Green-API غير صالحة.';
     } else if (qrJson?.type === 'alreadyLogged') {
       lastQrError = 'المنشأة لا تزال قيد تسجيل الخروج — يرجى الضغط مرة أخرى بعد ثوانٍ.';
-      await fetch(logoutResolved.url, { method: 'GET', signal: AbortSignal.timeout(10_000) }).catch(() => undefined);
+      await fetch(logoutResolved.url, { method: 'GET', signal: AbortSignal.timeout(6_000) }).catch(() => undefined);
     } else if (typeof qrJson?.message === 'string' && qrJson.message.trim()) {
       lastQrError = `استجابة Green-API: ${qrJson.message.trim().slice(0, 140)}`;
     } else if (!qrResp.ok) {
       lastQrError = `تعذر توليد QR من Green-API (${qrResp.status}).`;
     }
 
-    if (attempt < 3) {
-      await new Promise((r) => setTimeout(r, 1200));
+    if (attempt < 2) {
+      await new Promise((r) => setTimeout(r, 900));
     }
   }
 

@@ -251,6 +251,7 @@ export interface WhatsAppStatusPayload {
     connectedName: string | null;
     lastError: string | null;
     serverless: boolean;
+    persistentStorageReady?: boolean;
     groups: WhatsAppGroupItem[];
   };
   settings: WhatsAppSettings;

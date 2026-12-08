@@ -316,6 +316,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [sheikhWaQuickError, setSheikhWaQuickError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const hasLoadedOverviewRef = useRef(false);
+  const lastOverviewAtRef = useRef(0);
 
   // Forms state
   const [newStudent, setNewStudent] = useState({
@@ -420,13 +422,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return base.toISOString().slice(0, 10);
   };
 
-  const loadOverview = useCallback(async () => {
-    setError(null);
+  const loadOverview = useCallback(async (silent = false) => {
+    if (!silent) {
+      setError(null);
+    }
     try {
+      const shouldLoadWaMeLinks = !silent || section === 'whatsapp' || section === 'attendance';
       const [ov, links] = await Promise.all([
         apiRequest<AdminOverviewData>('/api/admin/overview'),
-        apiRequest<WaMeQuickSendPayload>('/api/admin/whatsapp/wa-me-links').catch(() => null),
+        shouldLoadWaMeLinks
+          ? apiRequest<WaMeQuickSendPayload>('/api/admin/whatsapp/wa-me-links').catch(() => null)
+          : Promise.resolve(null),
       ]);
+      hasLoadedOverviewRef.current = true;
+      lastOverviewAtRef.current = Date.now();
       setData(ov);
       if (links) {
         setWaMeLinks(links);
@@ -443,14 +452,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setDbStatus(dbs);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'تعذر تحميل بيانات الإدارة.');
+      if (!silent || !hasLoadedOverviewRef.current) {
+        setError(err instanceof Error ? err.message : 'تعذر تحميل بيانات الإدارة.');
+      }
     } finally {
       setLoading(false);
     }
   }, [isTeam, isSheikh, section]);
 
   useEffect(() => {
-    loadOverview();
+    void loadOverview(hasLoadedOverviewRef.current);
   }, [loadOverview, realtimeTick]);
 
   const loadSheikhWhatsAppStatus = useCallback(async () => {
@@ -567,12 +578,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   useEffect(() => {
     const interval = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
-        loadOverview();
+        void loadOverview(true);
       }
     }, 15_000);
     const onFocusOrVisible = () => {
-      if (document.visibilityState === 'visible') {
-        loadOverview();
+      if (document.visibilityState === 'visible' && Date.now() - lastOverviewAtRef.current >= 10_000) {
+        void loadOverview(true);
       }
     };
     window.addEventListener('focus', onFocusOrVisible);
@@ -588,7 +599,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   useEffect(() => {
     const interval = window.setInterval(() => {
       if (data?.stats?.todayCairo && getClientAcademyDateCairo() !== data.stats.todayCairo) {
-        loadOverview();
+        void loadOverview(true);
       }
     }, 30_000);
     return () => window.clearInterval(interval);
@@ -1204,7 +1215,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             )}
             <button
               type="button"
-              onClick={loadOverview}
+              onClick={() => void loadOverview(false)}
               className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
             >
               <RefreshCw className="h-3.5 w-3.5 text-sky-500" />
@@ -2320,7 +2331,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       )}
                       <button
                         type="button"
-                        onClick={loadOverview}
+                        onClick={() => void loadOverview(false)}
                         className="rounded-lg bg-emerald-800 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-900 cursor-pointer"
                       >
                         تحديث السجلات التقنية
@@ -3481,8 +3492,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <WhatsAppPanel
                   students={data.students}
                   defaultSheikhPhone={session.user?.phone}
+                  initialStatus={sheikhWaStatus}
                   onChanged={() => {
-                    void loadOverview();
+                    void loadOverview(true);
                     void loadSheikhWhatsAppStatus();
                   }}
                 />

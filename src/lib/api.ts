@@ -96,16 +96,44 @@ export async function apiRequest<T = unknown>(
   }
 
   const targetUrl = path.startsWith('http') ? path : `${API_BASE}${path}`;
-  const res = await fetch(targetUrl, {
-    cache: 'no-store',
-    credentials: 'include',
-    ...options,
-    headers,
-  });
+  const controller = !options.signal ? new AbortController() : null;
+  const timeoutId = controller ? window.setTimeout(() => controller.abort(), 25_000) : null;
+  let res: Response;
+  try {
+    res = await fetch(targetUrl, {
+      cache: 'no-store',
+      credentials: 'include',
+      ...options,
+      signal: options.signal ?? controller?.signal,
+      headers,
+    });
+  } catch (err) {
+    if (timeoutId !== null) window.clearTimeout(timeoutId);
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiError('انتهت مهلة الاتصال بالخادم. يرجى المحاولة مرة أخرى.', 408);
+    }
+    throw new ApiError('تعذر الاتصال بالخادم. تحقق من اتصال الإنترنت ثم أعد المحاولة.', 0);
+  } finally {
+    if (timeoutId !== null) window.clearTimeout(timeoutId);
+  }
 
-  const data = await res.json().catch(() => ({}));
+  const rawText = await res.text().catch(() => '');
+  let data: Record<string, unknown> = {};
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      data = {};
+    }
+  }
   if (!res.ok) {
-    const msg = typeof data?.error === 'string' ? data.error : 'حدث خطأ أثناء الاتصال بالخادم.';
+    const fallbackMsg =
+      res.status === 504 || res.status === 408
+        ? `انتهت مهلة استجابة الخادم (${res.status}). يرجى المحاولة مرة أخرى.`
+        : res.status >= 500
+        ? `تعذر استجابة الخادم مؤقتاً (${res.status}). يرجى المحاولة مرة أخرى.`
+        : `حدث خطأ أثناء الاتصال بالخادم (${res.status}).`;
+    const msg = typeof data?.error === 'string' && data.error.trim() ? data.error : fallbackMsg;
     const code = typeof data?.code === 'string' ? data.code : undefined;
 
     if (res.status === 503 && code === 'MAINTENANCE_MODE' && onMaintenanceCallback) {
