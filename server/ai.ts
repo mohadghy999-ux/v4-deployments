@@ -2088,7 +2088,7 @@ export async function generatePlatformTourScript(params: {
     'SELECT academy_name FROM platform_settings WHERE id = 1'
   );
   const academyName =
-    settings?.academy_name || 'منصة مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم';
+    settings?.academy_name || 'إدارة مكتب الشيخ عماره السعدني رحمه الله';
 
   const focusRole: TourFocusRole =
     params.focusRole && ['all', 'sheikh_teacher', 'student', 'team'].includes(params.focusRole)

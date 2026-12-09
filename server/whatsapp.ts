@@ -1027,7 +1027,7 @@ export async function sendGroupSelectionPromptToSheikhWhatsApp(
   let text: string;
   if (groups.length === 0) {
     text = [
-      `🕌 *منصة مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم*`,
+      `🕌 *إدارة مكتب الشيخ عماره السعدني رحمه الله*`,
       `✅ *تم ربط واتساب فضيلة الشيخ بالمنصة بنجاح!*`,
       ``,
       `⚠️ لم يتم العثور على جروبات واتساب في حسابك حالياً.`,
@@ -1039,7 +1039,7 @@ export async function sendGroupSelectionPromptToSheikhWhatsApp(
       .map((g, index) => `${index + 1}. *${g.name}* (${g.participantsCount} عضو)`);
 
     text = [
-      `🕌 *منصة مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم*`,
+      `🕌 *إدارة مكتب الشيخ عماره السعدني رحمه الله*`,
       `✅ *تم ربط واتساب فضيلة الشيخ بالمنصة بنجاح!*`,
       ``,
       `📌 *اختر الآن جروب الطلاب الذي سيُرسل إليه تقرير الغياب يومياً (الساعة ${time12} بتوقيت القاهرة) تلقائياً:*`,
@@ -1645,7 +1645,7 @@ export async function buildDailyAbsenceReport(settingsOverride?: WhatsAppSetting
     Number(settings.daily_absence_minute ?? 30)
   );
   const lines: string[] = [
-    `🕌 *مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم*`,
+    `🕌 *إدارة مكتب الشيخ عماره السعدني رحمه الله*`,
     `📋 *تقرير الغياب اليومي (الساعة ${scheduledTime12} بتوقيت القاهرة)*`,
     `📅 ${dayLabel} (${todayCairo})`,
     holiday ? `⚠️ ملاحظة: اليوم مسجل كعطلة رسمية (${holiday.title})` : '',
@@ -1894,7 +1894,7 @@ function formatWeeklyStudentReportMessage(params: {
   const latestLawhPending = weeklyWirds.find((w) => w.wird_type === 'lawh' && w.status === 'pending');
 
   const lines: string[] = [
-    `🕌 *مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم*`,
+    `🕌 *إدارة مكتب الشيخ عماره السعدني رحمه الله*`,
     `📑 *التقرير التفصيلي لمتابعة الطالب*`,
     `🗓️ الفترة: من ${startDate} إلى ${endDate}`,
     ``,
@@ -1948,7 +1948,7 @@ function formatWeeklyStudentReportMessage(params: {
 
   lines.push(``);
   lines.push(`نسأل الله أن يبارك في الطالب ويجعله من أهل القرآن وخاصته 🌿`);
-  lines.push(`— إدارة مكتب الشيخ محمد عمارة السعدني`);
+  lines.push(`— إدارة مكتب الشيخ عماره السعدني رحمه الله`);
 
   return lines.join('\n');
 }

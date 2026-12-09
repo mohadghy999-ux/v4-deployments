@@ -138,7 +138,7 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
   const [cronResultSummary, setCronResultSummary] = useState<string | null>(null);
 
   const [testPhone, setTestPhone] = useState('');
-  const [testText, setTestText] = useState('رسالة تجريبية من منصة مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم.');
+  const [testText, setTestText] = useState('رسالة تجريبية من إدارة مكتب الشيخ عماره السعدني رحمه الله.');
 
   const [telegramBotToken, setTelegramBotToken] = useState('');
   const [editingTelegramToken, setEditingTelegramToken] = useState(false);

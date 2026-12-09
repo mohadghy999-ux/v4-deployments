@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { db, logAudit, logTechnical } from './db.ts';
 import { broadcastCommunityEvent } from './realtime.ts';
-import { getCairoDateString, getCairoHourMinute, normalizeArabicDigits } from './security.ts';
+import { getCairoDateString, getCairoHourMinute, getSessionSecret, normalizeArabicDigits } from './security.ts';
 import {
   buildAllWeeklyStudentReportsMap,
   buildDailyAbsenceReport,
@@ -17,6 +17,46 @@ import {
 } from './whatsapp.ts';
 
 const TELEGRAM_API_ORIGIN = 'https://api.telegram.org';
+const PLATFORM_BRAND_NAME = 'إدارة مكتب الشيخ عماره السعدني رحمه الله';
+
+export function createStudentTelegramStartToken(studentId: number): string {
+  const ts36 = Math.floor(Date.now() / 1000).toString(36);
+  const body = `${studentId}_${ts36}`;
+  const sig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(`tg_student_link:${body}`)
+    .digest('base64url')
+    .slice(0, 18);
+  return `st_${body}_${sig}`;
+}
+
+export function verifyStudentTelegramStartToken(token: string): number | null {
+  const m = /^st_(\d+)_([0-9a-z]+)_([A-Za-z0-9_-]{12,32})$/.exec(String(token || '').trim());
+  if (!m) return null;
+  const studentId = Number(m[1]);
+  const ts36 = m[2];
+  const providedSig = m[3];
+  if (!Number.isInteger(studentId) || studentId <= 0) return null;
+
+  const issuedSec = parseInt(ts36, 36);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(issuedSec) || issuedSec > nowSec + 300) return null;
+  // Valid for 30 days
+  if (nowSec - issuedSec > 30 * 24 * 60 * 60) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(`tg_student_link:${studentId}_${ts36}`)
+    .digest('base64url')
+    .slice(0, 18);
+
+  const bufA = Buffer.from(expectedSig, 'utf8');
+  const bufB = Buffer.from(providedSig, 'utf8');
+  if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) {
+    return null;
+  }
+  return studentId;
+}
 
 export function getEffectiveTelegramBotToken(settings?: Partial<WhatsAppSettingsRow> | null): string {
   const dbToken = typeof settings?.telegram_bot_token === 'string' ? settings.telegram_bot_token.trim() : '';
@@ -358,7 +398,7 @@ export async function handleTelegramWebhookUpdate(update: unknown): Promise<{
         chatId,
         isPreformattedHtml: true,
         text:
-          `🕌 <b>مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم</b>\n\n` +
+          `🕌 <b>${PLATFORM_BRAND_NAME}</b>\n\n` +
           `معرّف هذه المجموعة على تليجرام هو:\n<code>${escapeHtml(chatId)}</code>\n\n` +
           `يمكن لفضيلة الشيخ لصق هذا المعرّف في خانة «معرّف محادثة/جروب الشيخ على تليجرام» داخل صفحة <b>ربط الواتساب والتقارير</b> لاستلام ملخص الغياب اليومي تلقائياً.`,
       });
@@ -368,6 +408,66 @@ export async function handleTelegramWebhookUpdate(update: unknown): Promise<{
   }
 
   if (/^\/start\b/i.test(text) || /^\/help\b/i.test(text)) {
+    const startArgMatch = /^\/start\s+(\S+)/i.exec(text);
+    const startParam = startArgMatch?.[1]?.trim() || '';
+    if (startParam.startsWith('st_')) {
+      const tokenStudentId = verifyStudentTelegramStartToken(startParam);
+      if (tokenStudentId) {
+        const targetStudent = await db.get<{
+          id: number;
+          full_name: string;
+          student_code: string | null;
+          group_name: string | null;
+        }>(
+          `SELECT u.id, u.full_name, u.student_code, g.name as group_name
+           FROM users u
+           LEFT JOIN groups g ON g.id = u.group_id
+           WHERE u.id = ? AND u.role = 'student' AND u.status = 'active'`,
+          tokenStudentId
+        );
+        if (targetStudent) {
+          const linkedAt = new Date().toISOString();
+          await db.run(
+            `UPDATE users
+             SET telegram_chat_id = ?, telegram_username = ?, telegram_linked_at = ?, updated_at = ?
+             WHERE id = ?`,
+            chatId,
+            tgUsername,
+            linkedAt,
+            linkedAt,
+            targetStudent.id
+          );
+          await logAudit({
+            actorType: 'student',
+            actorId: targetStudent.id,
+            actorLabel: targetStudent.full_name,
+            action: 'telegram_student_deep_linked',
+            targetType: 'telegram_chat',
+            targetId: chatId,
+            details: `تم ربط الطالب ${targetStudent.full_name} مباشرة من زر المنصة`,
+          });
+          broadcastCommunityEvent('platform:data_changed', {
+            reason: 'telegram_student_linked',
+            studentId: targetStudent.id,
+          });
+          await sendTelegramMessage({
+            botToken,
+            chatId,
+            isPreformattedHtml: true,
+            text:
+              `✅ <b>تم ربط حسابك في ${PLATFORM_BRAND_NAME} بنجاح!</b>\n\n` +
+              `👤 الطالب: <b>${escapeHtml(targetStudent.full_name)}</b>${
+                targetStudent.student_code ? ` (${escapeHtml(targetStudent.student_code)})` : ''
+              }${targetStudent.group_name ? `\n📚 الحلقة: ${escapeHtml(targetStudent.group_name)}` : ''}\n\n` +
+              `🔔 ستصلك تقارير الغياب اليومية والتقارير الأسبوعية المفصلة تلقائياً هنا.\n` +
+              `📊 يمكنك في أي وقت إرسال /report لعرض أحدث تقرير الآن.`,
+            replyMarkup: { remove_keyboard: true },
+          });
+          return { handled: true, action: 'student_deep_linked' };
+        }
+      }
+    }
+
     const existingLinked = await db.all<{ full_name: string; student_code: string | null }>(
       `SELECT full_name, student_code FROM users WHERE role = 'student' AND status = 'active' AND telegram_chat_id = ?`,
       chatId
@@ -385,7 +485,7 @@ export async function handleTelegramWebhookUpdate(update: unknown): Promise<{
       isPreformattedHtml: true,
       text:
         `السلام عليكم ورحمة الله وبركاته 🌿\n` +
-        `أهلاً بكم في بوت متابعة <b>مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم</b>.\n\n` +
+        `أهلاً بكم في بوت متابعة <b>${PLATFORM_BRAND_NAME}</b>.\n\n` +
         `لتفعيل استلام تقارير الغياب اليومية والتقارير الأسبوعية المفصلة لنجلكم تلقائياً، يُرجى الضغط على زر:\n` +
         `<b>«📱 مشاركة رقم الهاتف لتفعيل التقارير»</b> بالأسفل، أو كتابة رقم الهاتف المسجل في المنصة (مثال: <code>01012345678</code>).` +
         linkedSuffix,
@@ -722,7 +822,7 @@ export async function sendTelegramDailyAbsenceReports(options?: {
           const chatId = st.telegram_chat_id!.trim();
           const stStatus = statusById.get(st.id) === 'absent' ? 'غائب اليوم' : 'لم يُسجل حضوره حتى الآن';
           const alertMsg = [
-            `🕌 *مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم*`,
+            `🕌 *${PLATFORM_BRAND_NAME}*`,
             `⚠️ *تنبيه المتابعة اليومي للغياب (${todayCairo})*`,
             ``,
             `السلام عليكم ورحمة الله وبركاته،`,

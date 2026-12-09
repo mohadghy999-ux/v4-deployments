@@ -1349,11 +1349,17 @@ export async function initDatabase(): Promise<void> {
           ai_allow_points_modification, ai_allow_admin_operations, ai_system_rules,
           maintenance_mode, updated_at
         ) VALUES (
-          1, 'منصة مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم', 15, 5, 20, 0, 8, 1, 1, 1, 0, 0,
+          1, 'إدارة مكتب الشيخ عماره السعدني رحمه الله', 15, 5, 20, 0, 8, 1, 1, 1, 0, 0,
           'أنت مساعد ذكي متخصص في تعليم القرآن الكريم وأحكام التجويد وتنظيم خطط الحفظ والمراجعة بأسلوب تربوي لطيف وباللغة العربية الفصحى.',
           0, ?
         )
         ON CONFLICT (id) DO NOTHING`,
+        now
+      );
+      await pgClient.run(
+        `UPDATE platform_settings
+         SET academy_name = 'إدارة مكتب الشيخ عماره السعدني رحمه الله', updated_at = ?
+         WHERE id = 1 AND academy_name = 'منصة مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم'`,
         now
       );
       await pgClient.run(
@@ -1544,8 +1550,8 @@ export async function initDatabase(): Promise<void> {
   }
 
   // Initialize platform settings (auto_absence_enabled = 0: only deduct when Sheikh/Teacher explicitly marks absent)
-  const existingSettings = await db.get<{ id: number; auto_absence_enabled: number }>(
-    'SELECT id, auto_absence_enabled FROM platform_settings WHERE id = 1'
+  const existingSettings = await db.get<{ id: number; academy_name?: string; auto_absence_enabled: number }>(
+    'SELECT id, academy_name, auto_absence_enabled FROM platform_settings WHERE id = 1'
   );
   if (!existingSettings) {
     await db.run(
@@ -1556,14 +1562,22 @@ export async function initDatabase(): Promise<void> {
         ai_allow_points_modification, ai_allow_admin_operations, ai_system_rules,
         maintenance_mode, updated_at
       ) VALUES (
-        1, 'منصة مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم', 15, 5, 20, 0, 8, 1, 1, 1, 0, 0,
+        1, 'إدارة مكتب الشيخ عماره السعدني رحمه الله', 15, 5, 20, 0, 8, 1, 1, 1, 0, 0,
         'أنت مساعد ذكي متخصص في تعليم القرآن الكريم وأحكام التجويد وتنظيم خطط الحفظ والمراجعة بأسلوب تربوي لطيف وباللغة العربية الفصحى.',
         0, ?
       )`,
       now
     );
-  } else if (existingSettings.auto_absence_enabled) {
-    await db.run('UPDATE platform_settings SET auto_absence_enabled = 0, updated_at = ? WHERE id = 1', now);
+  } else {
+    if (existingSettings.academy_name === 'منصة مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم') {
+      await db.run(
+        `UPDATE platform_settings SET academy_name = 'إدارة مكتب الشيخ عماره السعدني رحمه الله', updated_at = ? WHERE id = 1`,
+        now
+      );
+    }
+    if (existingSettings.auto_absence_enabled) {
+      await db.run('UPDATE platform_settings SET auto_absence_enabled = 0, updated_at = ? WHERE id = 1', now);
+    }
   }
 
   const existingWa = await db.get('SELECT id FROM whatsapp_settings WHERE id = 1');

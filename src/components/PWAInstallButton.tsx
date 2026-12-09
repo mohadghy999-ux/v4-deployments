@@ -36,7 +36,7 @@ export const PWAInstallButton: React.FC = () => {
         {showIOSGuide && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
             <div className="w-full max-w-sm rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
-              <h3 className="text-base font-bold text-slate-900">تثبيت منصة دار القرآن على iOS</h3>
+              <h3 className="text-base font-bold text-slate-900">تثبيت إدارة مكتب الشيخ عماره السعدني رحمه الله على iOS</h3>
               <p className="mt-2 text-sm leading-relaxed text-slate-600">
                 1. اضغط على زر <strong>المشاركة (Share)</strong> أسفل متصفح Safari.
                 <br />

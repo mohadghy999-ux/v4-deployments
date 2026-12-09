@@ -1258,7 +1258,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {isTeam ? 'لوحة فريق التطوير' : isSheikh ? 'لوحة المشرف العام' : 'لوحة المعلم'}
                 </div>
                 <div className="text-[11px] text-slate-500 hidden sm:block">
-                  {data?.settings?.academy_name || 'منصة مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم'}
+                  {data?.settings?.academy_name || 'إدارة مكتب الشيخ عماره السعدني رحمه الله'}
                 </div>
               </div>
             </div>

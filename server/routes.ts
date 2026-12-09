@@ -64,12 +64,13 @@ import {
 } from './whatsapp.ts';
 import {
   configureTelegramBotAndWebhook,
+  createStudentTelegramStartToken,
+  getEffectiveTelegramBotToken,
   handleTelegramWebhookUpdate,
   runScheduledTelegramCron,
   sendTelegramDailyAbsenceReports,
   sendTelegramMessage,
   sendTelegramWeeklyReportsToParents,
-  getEffectiveTelegramBotToken,
   verifyTelegramWebhookSecret,
 } from './telegram.ts';
 
@@ -608,7 +609,7 @@ export function registerRoutes(app: Express): void {
 
       res.json({
         sheikhExists: Boolean(sheikh),
-        academyName: settings?.academy_name || 'منصة دار القرآن الكريم',
+        academyName: settings?.academy_name || 'إدارة مكتب الشيخ عماره السعدني رحمه الله',
         studentRegistrationOpen: Boolean(settings?.student_registration_open),
         teacherRegistrationOpen: Boolean(settings?.teacher_registration_open),
         maintenanceMode: Boolean(settings?.maintenance_mode),
@@ -1146,7 +1147,7 @@ export function registerRoutes(app: Express): void {
 
       await createNotification({
         userId: studentId,
-        title: 'أهلاً بك في منصة دار القرآن الكريم',
+        title: 'أهلاً بك في إدارة مكتب الشيخ عماره السعدني رحمه الله',
         body: `تم تفعيل حسابك فوراً. رقم الطالب: ${studentCode} · اسم المستخدم: ${username}`,
         type: 'success',
       });
@@ -2062,6 +2063,7 @@ export function registerRoutes(app: Express): void {
         `SELECT u.id, u.student_code, u.full_name, u.phone, u.username, u.status,
                 u.age, u.memorization_level, u.is_khatem, u.group_id, u.avatar_url, u.created_at,
                 u.parent_whatsapp, u.parent_relation, u.parent_whatsapp_linked,
+                u.telegram_chat_id, u.telegram_username, u.telegram_linked_at,
                 g.name as group_name, g.schedule_days, t.full_name as teacher_name
          FROM users u
          LEFT JOIN groups g ON g.id = u.group_id
@@ -2075,9 +2077,17 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
-      const platformSettings = await db.get<{ ai_enabled: number }>(
-        'SELECT ai_enabled FROM platform_settings WHERE id = 1'
+      const platformSettings = await db.get<{ ai_enabled: number; academy_name: string }>(
+        'SELECT ai_enabled, academy_name FROM platform_settings WHERE id = 1'
       );
+      const waSettings = await getWhatsAppSettings();
+      const botToken = getEffectiveTelegramBotToken(waSettings);
+      const botUsername = (waSettings.telegram_bot_username || '').trim();
+      const telegramStartToken = createStudentTelegramStartToken(targetStudentId);
+      const telegramConnectUrl = botUsername
+        ? `https://t.me/${botUsername}?start=${telegramStartToken}`
+        : null;
+
       const points = await getStudentPointsSummary(targetStudentId);
       const memorization = await db.all(
         `SELECT * FROM memorization_records WHERE student_id = ? ORDER BY recorded_date DESC, id DESC`,
@@ -2117,6 +2127,14 @@ export function registerRoutes(app: Express): void {
 
       res.json({
         student,
+        academyName: platformSettings?.academy_name || 'إدارة مكتب الشيخ عماره السعدني رحمه الله',
+        telegram: {
+          configured: Boolean(botToken && botUsername),
+          enabled: Boolean(waSettings.telegram_enabled),
+          botUsername: botUsername || null,
+          botLink: botUsername ? `https://t.me/${botUsername}` : null,
+          connectUrl: telegramConnectUrl,
+        },
         points,
         memorization,
         wirds,
@@ -2230,6 +2248,40 @@ export function registerRoutes(app: Express): void {
       }
 
       res.json({ ok: true, recipient: result.recipient });
+    })
+  );
+
+  app.post(
+    '/api/student/send-telegram-report',
+    authenticate,
+    requireRoles('student', 'team'),
+    ah(async (req: AuthenticatedRequest, res) => {
+      const targetStudentId =
+        req.auth!.role === 'student'
+          ? req.auth!.userId!
+          : req.auth!.impersonation?.studentId;
+
+      if (!targetStudentId) {
+        res.status(403).json({ error: 'لم يتم تحديد حساب الطالب.' });
+        return;
+      }
+
+      const result = await sendTelegramWeeklyReportsToParents({
+        force: true,
+        onlyStudentId: targetStudentId,
+        actorLabel: req.auth!.label,
+      });
+      if (result.sentCount === 0) {
+        res.status(400).json({
+          error:
+            result.errors[0]?.error ||
+            result.skippedReason ||
+            'يرجى ربط حساب تليجرام أولاً عبر الزر المخصص.',
+        });
+        return;
+      }
+
+      res.json({ ok: true });
     })
   );
 
@@ -5647,7 +5699,7 @@ export function registerRoutes(app: Express): void {
         text:
           typeof message === 'string' && message.trim()
             ? message.trim()
-            : 'رسالة تجريبية من بوت تليجرام لمكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم.',
+            : 'رسالة تجريبية من بوت تليجرام لإدارة مكتب الشيخ عماره السعدني رحمه الله.',
       });
       if (!sendRes.ok) {
         res.status(400).json({ error: sendRes.error || 'فشل إرسال رسالة الاختبار على تليجرام.' });

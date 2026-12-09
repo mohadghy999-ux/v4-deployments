@@ -488,7 +488,7 @@ function drawMockPlatformUI(
     ctx.direction = 'rtl';
     ctx.font = '800 19px Cairo, sans-serif';
     ctx.fillStyle = '#0F172A';
-    ctx.fillText('أهلاً بك في منصة مكتب الشيخ محمد عمارة السعدني', cardX + cardW / 2, cardY + 69);
+    ctx.fillText('أهلاً بك في إدارة مكتب الشيخ عماره السعدني رحمه الله', cardX + cardW / 2, cardY + 69);
 
     // Role Tabs Group (targetId: role_tabs)
     const tabsBox: HitBox = { x: cardX + 28, y: cardY + 86, w: cardW - 56, h: 40 };
@@ -645,7 +645,7 @@ function drawMockPlatformUI(
   ctx.textAlign = 'right';
   ctx.font = '800 14px Cairo, sans-serif';
   ctx.fillStyle = '#0F172A';
-  ctx.fillText('دار القرآن الكريم — منصة التحفيظ', winX + winW - 62, bodyTop + 19);
+  ctx.fillText('إدارة مكتب الشيخ عماره السعدني رحمه الله', winX + winW - 62, bodyTop + 19);
   ctx.font = '600 11px Cairo, sans-serif';
   ctx.fillStyle = '#64748B';
   ctx.fillText(

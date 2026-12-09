@@ -6,6 +6,8 @@ import {
   Bell,
   BookOpen,
   CalendarCheck,
+  CheckCircle2,
+  ExternalLink,
   Film,
   Flame,
   Gift,
@@ -13,6 +15,8 @@ import {
   LogOut,
   Menu,
   MessageCircle,
+  RefreshCw,
+  Send,
   ShieldAlert,
   Sparkles,
   Trophy,
@@ -77,6 +81,17 @@ interface StudentDashboardPayload {
     parent_whatsapp?: string | null;
     parent_relation?: string | null;
     parent_whatsapp_linked?: number;
+    telegram_chat_id?: string | null;
+    telegram_username?: string | null;
+    telegram_linked_at?: string | null;
+  };
+  academyName?: string;
+  telegram?: {
+    configured: boolean;
+    enabled: boolean;
+    botUsername: string | null;
+    botLink: string | null;
+    connectUrl: string | null;
   };
   aiEnabled?: boolean;
   points: PointsSummary;
@@ -178,6 +193,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   });
   const [savingProfile, setSavingProfile] = useState(false);
   const [sendingReportNow, setSendingReportNow] = useState(false);
+  const [sendingTelegramReportNow, setSendingTelegramReportNow] = useState(false);
 
   // Account Switcher Modal
   const [showSwitcher, setShowSwitcher] = useState(false);
@@ -311,6 +327,18 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     }
   };
 
+  const handleSendMyTelegramReportNow = async () => {
+    setSendingTelegramReportNow(true);
+    try {
+      await apiRequest<{ ok: boolean }>('/api/student/send-telegram-report', { method: 'POST' });
+      setToast('تم إرسال تقريرك التفصيلي المحدّث على تليجرام الآن!');
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : 'تعذر إرسال التقرير على تليجرام حالياً.');
+    } finally {
+      setSendingTelegramReportNow(false);
+    }
+  };
+
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingProfile(true);
@@ -403,7 +431,9 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               <Menu className="h-5 w-5" />
             </button>
             <div>
-              <div className="text-sm font-extrabold text-slate-900">منصة دار القرآن</div>
+              <div className="text-xs sm:text-sm font-extrabold text-slate-900 leading-snug">
+                {data?.academyName || 'إدارة مكتب الشيخ عماره السعدني رحمه الله'}
+              </div>
               {data?.student && (
                 <div className="text-[11px] text-slate-500">{data.student.full_name}</div>
               )}
@@ -461,8 +491,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 />
               </div>
               <div className="min-w-0">
-                <div className="text-sm font-extrabold text-slate-900 truncate">منصة دار القرآن</div>
-                <div className="text-[11px] text-slate-400 truncate">
+                <div className="text-xs font-extrabold text-slate-900 leading-snug">
+                  {data?.academyName || 'إدارة مكتب الشيخ عماره السعدني رحمه الله'}
+                </div>
+                <div className="text-[11px] text-slate-400 truncate mt-0.5">
                   {data?.student ? data.student.student_code : 'حساب الطالب'}
                 </div>
               </div>
@@ -616,6 +648,77 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               {/* OVERVIEW */}
               {activeTab === 'overview' && (
                 <div className="space-y-5">
+                  {/* Direct Telegram Linking Banner */}
+                  {data.student && (
+                    <div className="rounded-3xl border border-sky-200 bg-gradient-to-l from-sky-50/90 via-white to-cyan-50/50 p-5 shadow-[0_8px_30px_-10px_rgba(14,165,233,0.1)]">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                        <div className="flex items-start gap-3.5">
+                          <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-[#229ED9] text-white shadow-xs">
+                            <Send className="h-5 w-5" />
+                          </div>
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
+                                ربط حساب تليجرام لاستلام التقارير والتنبيهات
+                              </h2>
+                              {data.student.telegram_chat_id ? (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-extrabold text-emerald-800">
+                                  <CheckCircle2 className="h-3.5 w-3.5" />
+                                  مربوط {data.student.telegram_username ? `(${data.student.telegram_username})` : '✓'}
+                                </span>
+                              ) : (
+                                <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-extrabold text-amber-800">
+                                  غير مربوط بعد
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-xs text-slate-600 leading-relaxed">
+                              {data.student.telegram_chat_id
+                                ? 'حسابك مربوط الآن ببوت تليجرام وستصلك تقارير الغياب والتقارير الأسبوعية تلقائياً.'
+                                : data.telegram?.configured
+                                ? 'اضغط على الزر لفتح البوت ثم اضغط «بدء / Start» في تليجرام ليتم ربط حسابك تلقائياً دون كتابة أي بيانات.'
+                                : 'بوت تليجرام قيد التفعيل من فضيلة الشيخ حالياً؛ بمجرد تفعيله من لوحة الإدارة سيظهر رابط الربط هنا مباشرة.'}
+                            </p>
+                          </div>
+                        </div>
+
+                        {data.telegram?.configured && data.telegram.connectUrl && (
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            <a
+                              href={data.telegram.connectUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-2 rounded-2xl bg-[#229ED9] px-4 py-2.5 text-xs font-extrabold text-white shadow-xs transition hover:bg-[#1C88BC] whitespace-nowrap"
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" />
+                              {data.student.telegram_chat_id ? 'تحديث / إعادة ربط تليجرام' : 'ربط حساب تليجرام الآن'}
+                            </a>
+                            {data.student.telegram_chat_id ? (
+                              <button
+                                type="button"
+                                disabled={sendingTelegramReportNow}
+                                onClick={handleSendMyTelegramReportNow}
+                                className="inline-flex items-center gap-1.5 rounded-2xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-bold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                              >
+                                <Send className="h-3.5 w-3.5" />
+                                {sendingTelegramReportNow ? 'جاري الإرسال...' : 'أرسل تقريري على تليجرام'}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => void loadDashboard()}
+                                className="inline-flex items-center gap-1.5 rounded-2xl border border-sky-200 bg-white px-3.5 py-2.5 text-xs font-bold text-[#0077A8] hover:bg-sky-50 cursor-pointer whitespace-nowrap"
+                              >
+                                <RefreshCw className="h-3.5 w-3.5" />
+                                تحديث الحالة
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
                   {/* Soft Course-Style Progress Card 1: Memorization & Group */}
                   <div className="rounded-3xl bg-white p-5 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.06)] border border-slate-100/80">
                     <div className="flex flex-wrap items-center justify-between gap-4">
@@ -1269,6 +1372,19 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                         {sendingReportNow ? 'جاري إرسال التقرير...' : 'إرسال التقرير التفصيلي على الواتساب الآن'}
                       </button>
                     ) : null}
+                    {data.telegram?.configured && data.telegram.connectUrl && (
+                      <a
+                        href={data.telegram.connectUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#229ED9] px-4 py-2.5 text-xs font-bold text-white hover:bg-[#1C88BC] whitespace-nowrap"
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                        {data.student.telegram_chat_id
+                          ? `تليجرام مربوط (${data.student.telegram_username || '✓'}) — إعادة الربط`
+                          : 'ربط تليجرام لاستلام التقارير'}
+                      </a>
+                    )}
                   </div>
                 </form>
               )}
@@ -1364,8 +1480,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         )}
       </div>
 
-      {/* WHATSAPP LINKING PROMPT WHEN STUDENT HAS NOT LINKED YET */}
-      {data?.student && !data.student.parent_whatsapp_linked && !isImpersonated && (
+      {/* CONTACT LINKING PROMPT WHEN STUDENT HAS NOT LINKED WHATSAPP OR TELEGRAM YET */}
+      {data?.student && !data.student.parent_whatsapp_linked && !data.student.telegram_chat_id && !isImpersonated && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4" dir="rtl">
           <form
             onSubmit={handleSaveParentWhatsapp}
@@ -1377,16 +1493,41 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               </div>
               <div>
                 <h3 className="text-base font-extrabold text-slate-900">
-                  أدخل رقم الواتساب لاستلام تقريرك التفصيلي
+                  أدخل رقم الواتساب أو اربط تليجرام لاستلام تقريرك
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  سيصلك التقرير التفصيلي الكامل فور الحفظ من رقم الشيخ
+                  سيصلك التقرير التفصيلي الكامل فور الحفظ
                 </p>
               </div>
             </div>
 
+            {data.telegram?.configured && data.telegram.connectUrl && (
+              <div className="rounded-2xl border border-sky-200 bg-sky-50/80 p-3.5 space-y-2">
+                <div className="text-xs font-extrabold text-sky-950">
+                  الربط السريع عبر بوت تليجرام (الأسرع والأسهل):
+                </div>
+                <a
+                  href={data.telegram.connectUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#229ED9] py-2.5 px-3 text-xs font-extrabold text-white shadow-xs hover:bg-[#1C88BC]"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  ربط تليجرام بضغطة واحدة
+                </a>
+                <button
+                  type="button"
+                  onClick={() => void loadDashboard()}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-sky-200 bg-white py-2 px-3 text-[11px] font-bold text-[#0077A8] hover:bg-sky-50 cursor-pointer"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  تم الربط في تليجرام — تحديث والدخول للوحة الطالب
+                </button>
+              </div>
+            )}
+
             <div className="rounded-2xl bg-emerald-50/70 border border-emerald-100 p-3.5 text-xs text-emerald-950 leading-relaxed">
-              أدخل رقم الواتساب (رقمك الشخصي أو رقم الأب أو الأم)، وسيقوم التطبيق فوراً بأخذ الرقم وإرسال التقرير التفصيلي لحضورك ونقاطك وأورادك على الواتساب مباشرة، بالإضافة للمتابعة الأسبوعية.
+              أدخل رقم الواتساب (رقمك الشخصي أو رقم الأب أو الأم)، وسيقوم التطبيق فوراً بأخذ الرقم وإرسال التقرير التفصيلي لحضورك ونقاطك وأورادك، بالإضافة للمتابعة الأسبوعية.
             </div>
 
             {parentError && (

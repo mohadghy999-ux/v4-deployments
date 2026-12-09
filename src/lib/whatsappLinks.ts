@@ -99,7 +99,7 @@ export function buildFallbackDailyAbsenceWaMe(params: {
   }).format(new Date());
 
   const lines: string[] = [
-    `🕌 *مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم*`,
+    `🕌 *إدارة مكتب الشيخ عماره السعدني رحمه الله*`,
     `📋 *تقرير الغياب اليومي*`,
     `📅 ${dayLabel} (${params.todayCairo})`,
     params.holidayTitle ? `⚠️ ملاحظة: اليوم مسجل كعطلة رسمية (${params.holidayTitle})` : '',
@@ -153,7 +153,7 @@ export function buildFallbackStudentWeeklyWaMe(student: {
       : 'ولي أمر الطالب الفاضل';
 
   const message = [
-    `🕌 *مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم*`,
+    `🕌 *إدارة مكتب الشيخ عماره السعدني رحمه الله*`,
     `📑 *التقرير الأسبوعي لمتابعة الطالب*`,
     ``,
     `السلام عليكم ورحمة الله وبركاته، ${greetingTitle}:`,
@@ -163,7 +163,7 @@ export function buildFallbackStudentWeeklyWaMe(student: {
     `⭐ *الرصيد الحالي للنقاط:* *${Number(student.points_balance || 0)} نقطة*`,
     ``,
     `نسأل الله أن يبارك في الطالب ويجعله من أهل القرآن وخاصته 🌿`,
-    `— إدارة مكتب الشيخ محمد عمارة السعدني`,
+    `— إدارة مكتب الشيخ عماره السعدني رحمه الله`,
   ].join('\n');
 
   const rawTarget = student.parent_whatsapp || student.phone || '';
