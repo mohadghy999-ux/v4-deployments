@@ -26,9 +26,12 @@ const ARABIC_DIGIT_MAP: Record<string, string> = {
 export function normalizeWhatsAppPhoneClient(raw: string | null | undefined): string {
   const converted = String(raw || '').replace(/[٠-٩۰-۹]/g, (ch) => ARABIC_DIGIT_MAP[ch] ?? ch);
   let digits = converted.replace(/[^\d]/g, '');
-  if (!digits) return '';
+  if (!digits || /^0+$/.test(digits)) return '';
   if (digits.startsWith('00')) {
     digits = digits.slice(2);
+  }
+  if (/^2001[0125]\d{8}$/.test(digits)) {
+    digits = `2${digits.slice(2)}`;
   }
   if (/^01[0125]\d{8}$/.test(digits)) {
     digits = `2${digits}`;

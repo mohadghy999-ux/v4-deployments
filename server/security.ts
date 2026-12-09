@@ -160,7 +160,7 @@ export function getCairoHourMinute(date = new Date()): { hour: number; minute: n
     if (p.type !== 'literal') map[p.type] = p.value;
   }
   return {
-    hour: Number(map.hour || '0'),
+    hour: Number(map.hour || '0') % 24,
     minute: Number(map.minute || '0'),
     dateStr: `${map.year}-${map.month}-${map.day}`,
   };

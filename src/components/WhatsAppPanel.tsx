@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
   Clock,
-  FileText,
   Copy,
+  Edit3,
   ExternalLink,
+  FileText,
   KeyRound,
   Link2,
   Loader2,
@@ -16,6 +18,7 @@ import {
   Unlink,
   Users,
   Webhook,
+  X,
 } from 'lucide-react';
 import {
   apiRequest,
@@ -24,7 +27,11 @@ import {
   to12HourParts,
   to24Hour,
 } from '../lib/api';
-import { logWaMeQuickSendBackground } from '../lib/whatsappLinks';
+import {
+  buildFallbackStudentWeeklyWaMe,
+  logWaMeQuickSendBackground,
+  normalizeWhatsAppPhoneClient,
+} from '../lib/whatsappLinks';
 import type { WaMeQuickSendPayload, WhatsAppGroupItem, WhatsAppStatusPayload } from '../types';
 
 interface WhatsAppPanelProps {
@@ -33,6 +40,10 @@ interface WhatsAppPanelProps {
     full_name: string;
     student_code: string;
     status: string;
+    phone?: string | null;
+    group_name?: string | null;
+    is_khatem?: number;
+    points_balance?: number;
     parent_whatsapp?: string | null;
     parent_relation?: string | null;
     parent_whatsapp_linked?: number;
@@ -105,12 +116,23 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
   const [greenApiToken, setGreenApiToken] = useState('');
   const [editingGreenToken, setEditingGreenToken] = useState(false);
   const [greenApiQrDataUrl, setGreenApiQrDataUrl] = useState<string | null>(null);
+  const [greenApiPairingCode, setGreenApiPairingCode] = useState<string | null>(null);
   const [greenApiState, setGreenApiState] = useState<string | null>(null);
+  const [greenApiConnectedPhone, setGreenApiConnectedPhone] = useState<string | null>(
+    initialStatus?.settings.sheikh_phone || null
+  );
   const statusDataRef = useRef<WhatsAppStatusPayload | null>(initialStatus);
   const autoCheckedGreenStateRef = useRef(false);
 
   const [previewStudentId, setPreviewStudentId] = useState<string>('');
   const [previewText, setPreviewText] = useState<string | null>(null);
+  const [sendingSingleStudentId, setSendingSingleStudentId] = useState<number | null>(null);
+  const [studentFilter, setStudentFilter] = useState<'all' | 'missing_phone'>('all');
+  const [editingStudentPhoneId, setEditingStudentPhoneId] = useState<number | null>(null);
+  const [editingPhoneValue, setEditingPhoneValue] = useState('');
+  const [editingRelationValue, setEditingRelationValue] = useState('ولي الأمر');
+  const [savingStudentPhone, setSavingStudentPhone] = useState(false);
+  const [cronResultSummary, setCronResultSummary] = useState<string | null>(null);
 
   const [testPhone, setTestPhone] = useState('');
   const [testText, setTestText] = useState('رسالة تجريبية من منصة مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم.');
@@ -169,10 +191,15 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
           res.settings.hasGreenApiToken
         ) {
           autoCheckedGreenStateRef.current = true;
-          void apiRequest<{ ok: boolean; stateInstance: string }>('/api/admin/whatsapp/green-api/state')
+          void apiRequest<{ ok: boolean; stateInstance: string; connectedPhone?: string | null }>(
+            '/api/admin/whatsapp/green-api/state'
+          )
             .then((stateRes) => {
               if (stateRes?.stateInstance) {
                 setGreenApiState(stateRes.stateInstance);
+              }
+              if (stateRes?.connectedPhone) {
+                setGreenApiConnectedPhone(stateRes.connectedPhone);
               }
             })
             .catch(() => undefined);
@@ -208,18 +235,26 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
     return () => window.clearInterval(timer);
   }, [statusData?.runtime.connectionState, loadStatus]);
 
-  // Poll Green-API instance state while QR code is displayed inside the page
+  // Poll Green-API instance state while QR code or pairing code is awaiting authorization
   useEffect(() => {
-    if (!greenApiQrDataUrl) return;
+    if (!greenApiQrDataUrl && !greenApiPairingCode) return;
     const timer = window.setInterval(async () => {
       try {
-        const res = await apiRequest<{ ok: boolean; stateInstance: string }>(
+        const res = await apiRequest<{ ok: boolean; stateInstance: string; connectedPhone?: string | null }>(
           '/api/admin/whatsapp/green-api/state'
         );
         setGreenApiState(res.stateInstance);
+        if (res.connectedPhone) {
+          setGreenApiConnectedPhone(res.connectedPhone);
+        }
         if (res.stateInstance === 'authorized') {
           setGreenApiQrDataUrl(null);
-          setNotice('تم مسح الـ QR وربط رقم الواتساب الجديد ببوابة Green-API بنجاح!');
+          setGreenApiPairingCode(null);
+          setNotice(
+            res.connectedPhone
+              ? `تم ربط رقم الواتساب الجديد (+${res.connectedPhone}) ببوابة Green-API بنجاح!`
+              : 'تم ربط رقم الواتساب الجديد ببوابة Green-API بنجاح!'
+          );
           await loadStatus(false);
           onChanged?.();
         }
@@ -228,7 +263,7 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
       }
     }, 4000);
     return () => window.clearInterval(timer);
-  }, [greenApiQrDataUrl, loadStatus, onChanged]);
+  }, [greenApiQrDataUrl, greenApiPairingCode, loadStatus, onChanged]);
 
   const handleStartQr = async () => {
     setActionLoading('qr');
@@ -271,23 +306,57 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
     setError(null);
     setNotice(null);
     try {
-      const res = await apiRequest<WhatsAppStatusPayload & { ok: boolean }>(
-        '/api/admin/whatsapp/pairing-code',
-        {
-          method: 'POST',
-          body: JSON.stringify({ phone: pairingPhone }),
+      const useGreenApi =
+        connectionMode === 'green_api' ||
+        statusData?.settings.connection_mode === 'green_api' ||
+        Boolean(greenApiUrl.trim() && greenApiInstanceId.trim() && (greenApiToken.trim() || statusData?.settings.hasGreenApiToken));
+
+      const res = await apiRequest<
+        WhatsAppStatusPayload & {
+          ok: boolean;
+          mode?: string;
+          pairingCode?: string | null;
+          phone?: string;
         }
-      );
+      >('/api/admin/whatsapp/pairing-code', {
+        method: 'POST',
+        body: JSON.stringify({
+          phone: pairingPhone,
+          ...(useGreenApi
+            ? {
+                mode: 'green_api',
+                green_api_url: greenApiUrl.trim(),
+                green_api_instance_id: greenApiInstanceId.trim(),
+                ...(greenApiToken.trim() ? { green_api_token: greenApiToken.trim() } : {}),
+              }
+            : {}),
+        }),
+      });
       setStatusData(res);
-      const code = res.runtime?.pairingCode;
-      if (code) {
-        await copyPairingCode(code);
-        openMobileWhatsApp();
-        setNotice(
-          'تم توليد كود الربط ونسخه تلقائياً! سيصلك إشعار من واتساب على الموبايل — اضغط «ربط» وأدخل الكود، وبعدها ستصلك رسالة على الواتساب لاختيار جروب الطلاب.'
-        );
+      if (res.mode === 'green_api') {
+        setConnectionMode('green_api');
+        setGreenApiQrDataUrl(null);
+        setGreenApiState('notAuthorized');
+        if (res.pairingCode) {
+          setGreenApiPairingCode(res.pairingCode);
+          await copyPairingCode(res.pairingCode);
+          openMobileWhatsApp();
+          setNotice(
+            `تم تسجيل الخروج من الرقم السابق وتوليد كود ربط للرقم الجديد (+${res.phone || normalizeWhatsAppPhoneClient(pairingPhone)}) — أدخل الكود في واتساب > الأجهزة المرتبطة > ربط برقم الهاتف.`
+          );
+        }
+        onChanged?.();
       } else {
-        setNotice('تم بدء الربط — يرجى المتابعة في تطبيق واتساب على الهاتف.');
+        const code = res.runtime?.pairingCode;
+        if (code) {
+          await copyPairingCode(code);
+          openMobileWhatsApp();
+          setNotice(
+            'تم توليد كود الربط ونسخه تلقائياً! سيصلك إشعار من واتساب على الموبايل — اضغط «ربط» وأدخل الكود، وبعدها ستصلك رسالة على الواتساب لاختيار جروب الطلاب.'
+          );
+        } else {
+          setNotice('تم بدء الربط — يرجى المتابعة في تطبيق واتساب على الهاتف.');
+        }
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر توليد كود الربط.');
@@ -348,16 +417,19 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
       setActionLoading(null);
       onChanged?.();
 
-      void apiRequest<{ ok: boolean; stateInstance: string }>(
+      void apiRequest<{ ok: boolean; stateInstance: string; connectedPhone?: string | null }>(
         '/api/admin/whatsapp/green-api/state'
       )
         .then((stateRes) => {
           if (stateRes?.stateInstance) {
             setGreenApiState(stateRes.stateInstance);
+            if (stateRes.connectedPhone) {
+              setGreenApiConnectedPhone(stateRes.connectedPhone);
+            }
             setNotice(
               stateRes.stateInstance === 'authorized'
-                ? 'تم حفظ بيانات Green-API وتفعيلها — الحالة متصلة وجاهزة للإرسال التلقائي وجلب الجروبات.'
-                : `تم حفظ بيانات Green-API وتفعيلها (الحالة الحالية: ${stateRes.stateInstance}). إذا لم يكن الرقم مربوطاً بعد، اضغط «تغيير الرقم / توليد QR جديد».`
+                ? `تم حفظ بيانات Green-API وتفعيلها${stateRes.connectedPhone ? ` (الرقم المربوط: +${stateRes.connectedPhone})` : ''} — جاهزة للإرسال التلقائي وجلب الجروبات.`
+                : `تم حفظ بيانات Green-API وتفعيلها (الحالة الحالية: ${stateRes.stateInstance}). إذا لم يكن الرقم مربوطاً بعد، اضغط «تغيير الرقم / توليد QR جديد» أو اربط برقم الهاتف.`
             );
           }
         })
@@ -400,9 +472,10 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
       statusDataRef.current = res;
       setStatusData(res);
       applySettingsDraft(res);
+      setGreenApiPairingCode(null);
       setGreenApiQrDataUrl(res.qrCodeDataUrl);
       setGreenApiState(res.stateInstance || 'notAuthorized');
-      setNotice('تم تسجيل الخروج وتوليد رمز QR جديد — امسحه الآن من هاتفك الجديد مباشرة داخل الصفحة.');
+      setNotice('تم تسجيل الخروج من الرقم السابق وتوليد رمز QR جديد — امسحه الآن من هاتفك الجديد مباشرة داخل الصفحة.');
       onChanged?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر استدعاء logout وتوليد QR من Green-API.');
@@ -416,13 +489,22 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
     setError(null);
     setNotice(null);
     try {
-      const res = await apiRequest<{ ok: boolean; stateInstance: string }>(
+      const res = await apiRequest<{ ok: boolean; stateInstance: string; connectedPhone?: string | null }>(
         '/api/admin/whatsapp/green-api/state'
       );
       setGreenApiState(res.stateInstance);
+      if (res.connectedPhone) {
+        setGreenApiConnectedPhone(res.connectedPhone);
+      }
       if (res.stateInstance === 'authorized') {
         setGreenApiQrDataUrl(null);
-        setNotice('حالة Green-API: متصل ومفعل (authorized) — جاهز للإرسال وجلب الجروبات.');
+        setGreenApiPairingCode(null);
+        setNotice(
+          res.connectedPhone
+            ? `حالة Green-API: متصل ومفعل على الرقم +${res.connectedPhone} — جاهز للإرسال وجلب الجروبات.`
+            : 'حالة Green-API: متصل ومفعل (authorized) — جاهز للإرسال وجلب الجروبات.'
+        );
+        await loadStatus(false);
       } else {
         setNotice(`حالة المنشأة في Green-API حالياً: ${res.stateInstance}`);
       }
@@ -438,7 +520,12 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
     setError(null);
     setNotice(null);
     try {
-      if (connectionMode === 'green_api') {
+      const hasEnteredGreen = Boolean(
+        greenApiUrl.trim() &&
+          greenApiInstanceId.trim() &&
+          (greenApiToken.trim() || statusData?.settings.hasGreenApiToken)
+      );
+      if (connectionMode === 'green_api' || (connectionMode !== 'webhook' && connectionMode !== 'baileys' && hasEnteredGreen)) {
         const trimmedUrl = greenApiUrl.trim();
         const trimmedId = greenApiInstanceId.trim();
         if (!trimmedUrl || !trimmedId || (!greenApiToken.trim() && !statusData?.settings.hasGreenApiToken)) {
@@ -466,6 +553,8 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
             }
           );
           setGreenApiToken('');
+          setConnectionMode('green_api');
+          statusDataRef.current = updated;
           setStatusData(updated);
           applySettingsDraft(updated);
         }
@@ -502,11 +591,73 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
       setGroups(res.groups || []);
       setNotice(
         res.groups.length > 0
-          ? `تم جلب ${res.groups.length} مجموعة واتساب بنجاح.`
-          : 'لم يتم العثور على جروبات واتساب في الحساب.'
+          ? `تم جلب ${res.groups.length} مجموعة واتساب بنجاح — اختر الجروب المطلوب من القائمة ثم اضغط حفظ.`
+          : 'لم يتم العثور على جروبات واتساب في الحساب. تأكد من أن رقم الواتساب مربوط ومنضم لجروب واحد على الأقل، أو اكتب معرّف الجروب يدوياً.'
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر جلب المجموعات.');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleRunScheduledCronNow = async () => {
+    setActionLoading('cron_tick');
+    setError(null);
+    setNotice(null);
+    setCronResultSummary(null);
+    try {
+      const res = await apiRequest<
+        WhatsAppStatusPayload & {
+          ok: boolean;
+          whatsapp?: {
+            cairoTime: string;
+            canSend: boolean;
+            skippedReason?: string;
+            dailyAbsence?: { executed: boolean; skippedReason?: string; error?: string } | null;
+            weeklyReports?: {
+              executed: boolean;
+              skippedReason?: string;
+              sentCount: number;
+              failedCount: number;
+              errors?: Array<{ studentName: string; error: string }>;
+            } | null;
+          };
+        }
+      >('/api/admin/whatsapp/cron-tick', { method: 'POST' });
+      if (res.settings && res.runtime) {
+        statusDataRef.current = res;
+        setStatusData(res);
+      }
+      const w = res.whatsapp;
+      if (!w) {
+        setCronResultSummary('تم فحص الجدولة بنجاح.');
+      } else if (!w.canSend) {
+        setCronResultSummary(`الوقت بتوقيت القاهرة: ${w.cairoTime} · متوقف: ${w.skippedReason || 'الوضع الحالي غير تلقائي'}`);
+        setError(w.skippedReason || 'الوضع الحالي لا يدعم الإرسال التلقائي.');
+      } else {
+        const dailyTxt = w.dailyAbsence?.executed
+          ? 'الغياب اليومي: تم الإرسال الآن ✓'
+          : `الغياب اليومي: ${w.dailyAbsence?.error || w.dailyAbsence?.skippedReason || 'لم يُنفذ'}`;
+        const firstWeeklyErr = w.weeklyReports?.errors?.[0];
+        const weeklyTxt = w.weeklyReports?.executed
+          ? `التقرير الأسبوعي للطلاب: تم إرسال ${w.weeklyReports.sentCount}${
+              w.weeklyReports.failedCount ? ` · فشل ${w.weeklyReports.failedCount}` : ''
+            }`
+          : firstWeeklyErr
+          ? `التقرير الأسبوعي للطلاب: فشل (${firstWeeklyErr.studentName}: ${firstWeeklyErr.error})`
+          : `التقرير الأسبوعي للطلاب: ${w.weeklyReports?.skippedReason || 'في انتظار الموعد'}`;
+        const summary = `توقيت القاهرة (${w.cairoTime}) — ${dailyTxt} | ${weeklyTxt}`;
+        setCronResultSummary(summary);
+        if (w.dailyAbsence?.error || firstWeeklyErr) {
+          setError(w.dailyAbsence?.error || `${firstWeeklyErr!.studentName}: ${firstWeeklyErr!.error}`);
+        } else {
+          setNotice(summary);
+        }
+      }
+      onChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر فحص وتشغيل الجدولة.');
     } finally {
       setActionLoading(null);
     }
@@ -629,6 +780,7 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
 
   const handleSendWeeklyReportsNow = async (singleStudentId?: number) => {
     setActionLoading(singleStudentId ? 'weekly_single' : 'weekly_all');
+    if (singleStudentId) setSendingSingleStudentId(singleStudentId);
     setError(null);
     setNotice(null);
     try {
@@ -636,9 +788,13 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
         WhatsAppStatusPayload & {
           ok: boolean;
           result: {
+            executed?: boolean;
+            skippedReason?: string;
+            totalEligible?: number;
             sentCount: number;
             failedCount: number;
             skippedNoParent: number;
+            errors?: Array<{ studentName: string; error: string }>;
           };
         }
       >('/api/admin/whatsapp/send-weekly-reports', {
@@ -647,16 +803,62 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
       });
       setStatusData(res);
       const r = res.result;
-      setNotice(
-        `تم إرسال ${r.sentCount} تقرير أسبوعي بنجاح` +
-          (r.failedCount ? ` · فشل ${r.failedCount}` : '') +
-          (r.skippedNoParent ? ` · بدون رقم ولي أمر: ${r.skippedNoParent}` : '')
-      );
+      const firstErr = r.errors?.[0];
+      if (r.sentCount === 0) {
+        const detailMsg = firstErr
+          ? `لم يتم إرسال أي تقرير — ${firstErr.studentName}: ${firstErr.error}`
+          : r.skippedReason ||
+            `لم يتم إرسال أي تقرير (بدون رقم واتساب صالح: ${r.skippedNoParent}). تأكد من ربط أرقام أولياء الأمور أو الطلاب.`;
+        setError(detailMsg);
+      } else {
+        setNotice(
+          `تم إرسال ${r.sentCount} تقرير أسبوعي بنجاح` +
+            (r.failedCount ? ` · فشل ${r.failedCount}` : '') +
+            (r.skippedNoParent ? ` · بدون رقم صالح: ${r.skippedNoParent}` : '')
+        );
+        if (r.failedCount > 0 && firstErr) {
+          setError(`فشل الإرسال لـ ${r.failedCount} طالب — أول سبب (${firstErr.studentName}): ${firstErr.error}`);
+        }
+      }
       onChanged?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر إرسال التقارير الأسبوعية.');
     } finally {
       setActionLoading(null);
+      setSendingSingleStudentId(null);
+    }
+  };
+
+  const handleStartEditStudentPhone = (st: WhatsAppPanelProps['students'][number]) => {
+    setEditingStudentPhoneId(st.id);
+    setEditingPhoneValue(st.parent_whatsapp || st.phone || '');
+    setEditingRelationValue(
+      st.parent_relation && ['الأب', 'الأم', 'ولي الأمر'].includes(st.parent_relation)
+        ? st.parent_relation
+        : 'ولي الأمر'
+    );
+  };
+
+  const handleSaveStudentParentPhone = async (studentId: number) => {
+    setSavingStudentPhone(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest(`/api/admin/users/${studentId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          parentWhatsapp: editingPhoneValue.trim(),
+          parentRelation: editingRelationValue,
+        }),
+      });
+      setEditingStudentPhoneId(null);
+      setNotice('تم حفظ رقم واتساب ولي الأمر بنجاح.');
+      await loadStatus(false);
+      onChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر حفظ رقم واتساب ولي الأمر.');
+    } finally {
+      setSavingStudentPhone(false);
     }
   };
 
@@ -706,9 +908,15 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
   const isWaMeActive = savedMode === 'wa_me';
   const connState = runtime?.connectionState || 'disconnected';
   const isConnected = connState === 'connected';
+  const activeSendingPhone = greenApiConnectedPhone || runtime?.connectedPhone || statusData?.settings.sheikh_phone || null;
+  const isGreenModeSelected = connectionMode === 'green_api' || savedMode === 'green_api';
+  const displayedPairingCode = greenApiPairingCode || runtime?.pairingCode || null;
   const linkedStudentsCount =
     statusData?.parentStats?.linkedStudents ??
     students.filter((s) => Boolean(s.parent_whatsapp_linked && s.parent_whatsapp)).length;
+  const reachableStudentsCount =
+    statusData?.parentStats?.reachableStudents ??
+    students.filter((s) => s.status === 'active' && Boolean(s.parent_whatsapp || s.phone)).length;
   const activeStudentsCount =
     statusData?.parentStats?.totalActiveStudents ?? students.filter((s) => s.status === 'active').length;
 
@@ -892,6 +1100,11 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
                   }`}
                 >
                   حالة المنشأة: {greenApiState === 'authorized' ? 'متصلة (authorized)' : greenApiState}
+                </span>
+              )}
+              {activeSendingPhone && (
+                <span className="rounded-full bg-slate-100 px-3 py-0.5 text-[11px] font-extrabold text-slate-800 font-mono-num" dir="ltr">
+                  الرقم المرسل: +{activeSendingPhone}
                 </span>
               )}
             </div>
@@ -1094,10 +1307,12 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
       {/* Step 1: Link Sheikh WhatsApp */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <div className="rounded-3xl border border-slate-100 bg-white p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)] space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <QrCode className="h-5 w-5 text-emerald-700" />
-              <h3 className="text-base font-extrabold text-slate-900">1. ربط حساب واتساب الشيخ (اختياري للوضع الآلي)</h3>
+              <h3 className="text-base font-extrabold text-slate-900">
+                1. تغيير / ربط رقم واتساب فضيلة الشيخ المرسل
+              </h3>
             </div>
             {isConnected && (
               <button
@@ -1112,19 +1327,37 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
             )}
           </div>
 
-          {runtime?.serverless && (
-            <div className="rounded-2xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-950 leading-relaxed space-y-1">
-              <div className="font-extrabold">ملاحظة الاستضافة السحابية (Vercel Serverless):</div>
-              <div>
-                • الخيار المجاني والجاهز فوراً هنا هو <strong>وضع الإرسال السريع (wa.me)</strong> بالأعلى — يعمل بدون خادم Baileys أو بوابات خارجية.
-              </div>
-              <div>
-                • أما الربط الآلي في الخلفية عبر Baileys فيتطلب خادم Node.js متواصل مثل Render، أو بوابة HTTP Webhook خارجية.
-              </div>
+          {activeSendingPhone && (
+            <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-bold text-emerald-950">الرقم الحالي الذي يرسل الرسائل والتقارير:</span>
+              <span className="font-mono-num font-extrabold text-emerald-800" dir="ltr">
+                +{activeSendingPhone}
+              </span>
             </div>
           )}
 
-          {isConnected ? (
+          {isGreenModeSelected ? (
+            <div className="rounded-2xl border border-sky-200 bg-sky-50/70 p-3.5 text-xs text-sky-950 leading-relaxed space-y-1">
+              <div className="font-extrabold">تغيير رقم الشيخ عبر بوابة Green-API (يعمل على Vercel مباشرة):</div>
+              <div>
+                أدخل رقم هاتف الشيخ الجديد بالأسفل واضغط «تغيير الرقم بكود ربط» ليصلك كود الربط على نفس الهاتف، أو اضغط «تغيير الرقم / توليد QR جديد» لمسح الرمز من الهاتف الجديد.
+              </div>
+            </div>
+          ) : (
+            runtime?.serverless && (
+              <div className="rounded-2xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-950 leading-relaxed space-y-1">
+                <div className="font-extrabold">ملاحظة الاستضافة السحابية (Vercel Serverless):</div>
+                <div>
+                  • الخيار المجاني والجاهز فوراً هنا هو <strong>وضع الإرسال السريع (wa.me)</strong> بالأعلى، أو <strong>بوابة Green-API</strong> لتغيير الرقم والإرسال الآلي.
+                </div>
+                <div>
+                  • أما الربط المباشر عبر Baileys فيتطلب خادم Node.js متواصل مثل Render.
+                </div>
+              </div>
+            )
+          )}
+
+          {isConnected && !isGreenModeSelected ? (
             <div className="rounded-2xl border border-emerald-200 bg-emerald-50/60 p-4 space-y-2">
               <div className="text-sm font-extrabold text-emerald-950">
                 واتساب فضيلة الشيخ مربوط وجاهز للإرسال التلقائي
@@ -1140,14 +1373,18 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
             </div>
           ) : (
             <div className="space-y-4">
-              {/* Primary One-Tap Mobile Linking Flow */}
+              {/* Primary One-Tap Mobile Linking / Number Switching Flow */}
               <form onSubmit={handlePairingCode} className="rounded-2xl border border-emerald-200 bg-emerald-50/40 p-4 space-y-3">
                 <div>
                   <div className="text-xs font-extrabold text-emerald-950">
-                    الطريقة الأسرع: الربط المباشر من نفس الموبايل
+                    {isGreenModeSelected
+                      ? 'تغيير رقم الشيخ بكود ربط على نفس الموبايل (Green-API)'
+                      : 'الطريقة الأسرع: الربط المباشر من نفس الموبايل'}
                   </div>
                   <div className="text-[11px] text-slate-600 mt-0.5 leading-relaxed">
-                    اضغط ربط ليفتح الواتساب على موبايلك ويصلك إشعار «ربط جهاز»، وبمجرد إتمام الربط ستصلك رسالة داخل الواتساب لاختيار جروب الطلاب.
+                    {isGreenModeSelected
+                      ? 'اكتب رقم واتساب الشيخ الجديد واضغط الزر؛ سيتم تسجيل الخروج من الرقم السابق وتوليد كود من 8 أرقام تدخله في واتساب ← الأجهزة المرتبطة ← ربط برقم الهاتف.'
+                      : 'اضغط ربط ليفتح الواتساب على موبايلك ويصلك إشعار «ربط جهاز»، وبمجرد إتمام الربط ستصلك رسالة داخل الواتساب لاختيار جروب الطلاب.'}
                   </div>
                 </div>
                 <div className="flex flex-col sm:flex-row gap-2">
@@ -1173,21 +1410,21 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
                     ) : (
                       <KeyRound className="h-3.5 w-3.5" />
                     )}
-                    ربط واتساب الموبايل الآن
+                    {isGreenModeSelected ? 'تغيير الرقم بكود ربط' : 'ربط واتساب الموبايل الآن'}
                   </button>
                 </div>
-                {runtime?.pairingCode && (
+                {displayedPairingCode && (
                   <div className="rounded-xl border border-emerald-200 bg-white p-3.5 text-center space-y-2.5">
                     <div className="text-[11px] font-semibold text-slate-600">
-                      كود الربط (تم نسخه تلقائياً — أدخله عند ظهور إشعار واتساب واضغط ربط):
+                      كود الربط (تم نسخه تلقائياً — أدخله في واتساب &larr; الأجهزة المرتبطة &larr; ربط جهاز &larr; الربط برقم الهاتف):
                     </div>
                     <div className="flex items-center justify-center gap-2">
                       <div className="font-mono-num text-2xl font-extrabold tracking-widest text-emerald-800 tabular-nums" dir="ltr">
-                        {runtime.pairingCode}
+                        {displayedPairingCode}
                       </div>
                       <button
                         type="button"
-                        onClick={() => copyPairingCode(runtime.pairingCode!)}
+                        onClick={() => copyPairingCode(displayedPairingCode)}
                         className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100 whitespace-nowrap cursor-pointer"
                       >
                         <Copy className="h-3 w-3" />
@@ -1216,28 +1453,28 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
                   </div>
                   <button
                     type="button"
-                    disabled={actionLoading === 'qr'}
-                    onClick={handleStartQr}
+                    disabled={actionLoading === 'qr' || actionLoading === 'green_qr'}
+                    onClick={isGreenModeSelected ? handleGreenApiLogoutAndQr : handleStartQr}
                     className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    {actionLoading === 'qr' ? (
+                    {actionLoading === 'qr' || actionLoading === 'green_qr' ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
                       <QrCode className="h-3.5 w-3.5 text-emerald-700" />
                     )}
-                    توليد رمز QR
+                    {isGreenModeSelected ? 'تغيير الرقم / توليد QR جديد' : 'توليد رمز QR'}
                   </button>
                 </div>
 
-                {runtime?.qrCodeDataUrl && (
+                {(greenApiQrDataUrl || runtime?.qrCodeDataUrl) && (
                   <div className="flex flex-col items-center justify-center rounded-2xl bg-white p-4 border border-slate-200">
                     <img
-                      src={runtime.qrCodeDataUrl}
+                      src={greenApiQrDataUrl || runtime?.qrCodeDataUrl || ''}
                       alt="WhatsApp QR Code"
                       className="h-52 w-52 rounded-xl border border-slate-100"
                     />
                     <span className="mt-2 text-[11px] font-semibold text-slate-500">
-                      امسح الرمز من واتساب الشيخ خلال دقيقة
+                      امسح الرمز من واتساب الشيخ الجديد خلال دقيقة
                     </span>
                   </div>
                 )}
@@ -1316,7 +1553,7 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
               </div>
             </div>
 
-            {groups.length > 0 && (
+            {groups.length > 0 ? (
               <select
                 value={selectedGroupJid}
                 onChange={(e) => {
@@ -1327,13 +1564,17 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
                 }}
                 className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm"
               >
-                <option value="">اختر جروب الشيخ من القائمة...</option>
+                <option value="">اختر جروب الشيخ من القائمة ({groups.length} جروب)...</option>
                 {groups.map((g) => (
                   <option key={g.jid} value={g.jid}>
                     {g.name} {g.participantsCount > 0 ? `(${g.participantsCount} عضو)` : '(جروب واتساب)'}
                   </option>
                 ))}
               </select>
+            ) : (
+              <div className="rounded-xl border border-dashed border-sky-200 bg-white/70 px-3 py-2 text-[11px] text-slate-600">
+                لم تظهر الجروبات بعد — اضغط زر <strong>«جلب جروبات الواتساب»</strong> بالأعلى لجلب كل جروباتك من الواتساب، أو اكتب معرّف الجروب بالأسفل.
+              </div>
             )}
 
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -1564,27 +1805,48 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
             )}
           </div>
 
-          <button
-            type="submit"
-            disabled={actionLoading === 'save'}
-            className="w-full rounded-2xl bg-emerald-700 py-3 text-xs sm:text-sm font-bold text-white hover:bg-emerald-800 disabled:opacity-50 cursor-pointer"
-          >
-            {actionLoading === 'save' ? 'جاري الحفظ...' : 'حفظ إعدادات الواتساب والجدولة'}
-          </button>
+          {cronResultSummary && (
+            <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-[11px] font-bold text-slate-700 leading-relaxed">
+              {cronResultSummary}
+            </div>
+          )}
+
+          <div className="flex flex-col sm:flex-row gap-2.5">
+            <button
+              type="submit"
+              disabled={actionLoading === 'save'}
+              className="flex-1 rounded-2xl bg-emerald-700 py-3 px-4 text-xs sm:text-sm font-bold text-white hover:bg-emerald-800 disabled:opacity-50 cursor-pointer"
+            >
+              {actionLoading === 'save' ? 'جاري الحفظ...' : 'حفظ إعدادات الواتساب والجدولة'}
+            </button>
+            <button
+              type="button"
+              disabled={actionLoading === 'cron_tick'}
+              onClick={handleRunScheduledCronNow}
+              className="inline-flex items-center justify-center gap-1.5 rounded-2xl border border-sky-200 bg-[#F0F9FF] py-3 px-4 text-xs font-extrabold text-[#0077A8] hover:bg-[#E1F4FD] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              {actionLoading === 'cron_tick' ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Clock className="h-4 w-4" />
+              )}
+              فحص وتنفيذ الجدولة الآن
+            </button>
+          </div>
         </form>
       </div>
 
       {/* Step 3: Daily Absence & Student Weekly Reports via wa.me + Manual Triggers */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <div className="rounded-3xl border border-slate-100 bg-white p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)] space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Send className="h-5 w-5 text-emerald-700" />
               <h3 className="text-base font-extrabold text-slate-900">إرسال فوري ومعاينة التقارير</h3>
             </div>
             <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-3 py-1 text-xs font-bold text-emerald-800">
               <Link2 className="h-3.5 w-3.5" />
-              أولياء الأمور المربوطين: {linkedStudentsCount} / {activeStudentsCount}
+              أولياء الأمور المربوطين: {linkedStudentsCount} · متاح الإرسال: {reachableStudentsCount} / {activeStudentsCount}
             </span>
           </div>
 
@@ -1662,51 +1924,175 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
             </div>
           )}
 
-          {/* Quick wa.me list per student */}
+          {/* Quick wa.me & automatic send list per student */}
           <div className="rounded-2xl border border-slate-200 bg-[#F8FAFC] p-4 space-y-2.5">
-            <div className="text-xs font-extrabold text-slate-800">
-              إرسال التقرير الأسبوعي عبر رابط واتساب (wa.me) لكل طالب
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-extrabold text-slate-800">
+                إرسال التقرير الأسبوعي لأولياء الأمور (ربط الرقم + إرسال آلي أو wa.me)
+              </div>
+              <div className="inline-flex rounded-xl border border-slate-200 bg-white p-0.5 text-[11px] font-bold">
+                <button
+                  type="button"
+                  onClick={() => setStudentFilter('all')}
+                  className={`rounded-lg px-2.5 py-1 cursor-pointer ${
+                    studentFilter === 'all' ? 'bg-emerald-700 text-white' : 'text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  الكل ({students.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStudentFilter('missing_phone')}
+                  className={`rounded-lg px-2.5 py-1 cursor-pointer ${
+                    studentFilter === 'missing_phone' ? 'bg-amber-600 text-white' : 'text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  بدون رقم ({students.filter((s) => !s.parent_whatsapp && !s.phone).length})
+                </button>
+              </div>
             </div>
-            <div className="max-h-56 overflow-y-auto divide-y divide-slate-200/70 rounded-xl border border-slate-200 bg-white">
-              {students.length === 0 ? (
-                <div className="p-4 text-center text-xs text-slate-500">لا يوجد طلاب مسجلون بعد.</div>
-              ) : (
-                students.map((st) => {
-                  const rep = waMeData?.studentReports?.[st.id];
+            <div className="max-h-72 overflow-y-auto divide-y divide-slate-200/70 rounded-xl border border-slate-200 bg-white">
+              {(() => {
+                const visibleStudents =
+                  studentFilter === 'missing_phone'
+                    ? students.filter((s) => !s.parent_whatsapp && !s.phone)
+                    : students;
+                if (visibleStudents.length === 0) {
                   return (
-                    <div key={st.id} className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
-                      <div className="min-w-0">
-                        <div className="font-bold text-slate-900 truncate">{st.full_name}</div>
-                        <div className="text-[11px] text-slate-500 font-mono-num" dir="ltr">
-                          {rep?.targetPhone
-                            ? `+${rep.targetPhone}`
-                            : st.parent_whatsapp || 'اختيار الرقم من واتساب'}
+                    <div className="p-4 text-center text-xs text-slate-500">
+                      {studentFilter === 'missing_phone'
+                        ? 'ما شاء الله، جميع الطلاب لديهم أرقام مسجلة!'
+                        : 'لا يوجد طلاب مسجلون بعد.'}
+                    </div>
+                  );
+                }
+                return visibleStudents.map((st) => {
+                  const serverRep = waMeData?.studentReports?.[st.id];
+                  const fallbackRep = buildFallbackStudentWeeklyWaMe(st);
+                  const rep = serverRep || {
+                    studentId: st.id,
+                    studentName: st.full_name,
+                    studentCode: st.student_code,
+                    targetPhone: fallbackRep.targetPhone,
+                    phoneSource: st.parent_whatsapp
+                      ? ('parent' as const)
+                      : st.phone
+                      ? ('student' as const)
+                      : ('none' as const),
+                    parentRelation: st.parent_relation || null,
+                    message: fallbackRep.message,
+                    waMeUrl: fallbackRep.waMeUrl,
+                  };
+                  const isEditingThis = editingStudentPhoneId === st.id;
+                  const parentNorm = st.parent_whatsapp ? normalizeWhatsAppPhoneClient(st.parent_whatsapp) : '';
+                  const studentNorm = st.phone ? normalizeWhatsAppPhoneClient(st.phone) : '';
+
+                  return (
+                    <div key={st.id} className="px-3 py-2.5 text-xs space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-bold text-slate-900 truncate">{st.full_name}</div>
+                          <div className="text-[11px] mt-0.5 flex flex-wrap items-center gap-1.5">
+                            {parentNorm ? (
+                              <span className="text-emerald-700 font-semibold font-mono-num" dir="ltr">
+                                {st.parent_relation || 'ولي الأمر'}: +{parentNorm}
+                              </span>
+                            ) : studentNorm ? (
+                              <span className="text-sky-700 font-semibold font-mono-num" dir="ltr">
+                                رقم الطالب (بديل): +{studentNorm}
+                              </span>
+                            ) : (
+                              <span className="text-amber-700 font-bold">بدون رقم ولي أمر أو طالب</span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleStartEditStudentPhone(st)}
+                              className="inline-flex items-center gap-0.5 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                            >
+                              <Edit3 className="h-2.5 w-2.5" />
+                              {parentNorm ? 'تعديل الرقم' : 'ربط رقم ولي الأمر'}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {!isWaMeActive && rep.targetPhone && (
+                            <button
+                              type="button"
+                              disabled={sendingSingleStudentId === st.id || actionLoading === 'weekly_single'}
+                              onClick={() => handleSendWeeklyReportsNow(st.id)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-[#00A8E8] px-2.5 py-1.5 text-[11px] font-extrabold text-white hover:bg-[#0094CD] disabled:opacity-50 cursor-pointer"
+                            >
+                              {sendingSingleStudentId === st.id ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Send className="h-3 w-3" />
+                              )}
+                              إرسال آلي
+                            </button>
+                          )}
+                          <a
+                            href={rep.waMeUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={() =>
+                              logWaMeQuickSendBackground({
+                                jobType: 'weekly_parent_report',
+                                recipient: rep.targetPhone || 'wa.me',
+                                recipientName: st.full_name,
+                                studentId: st.id,
+                                messageBody: rep.message,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg bg-[#25D366] px-2.5 py-1.5 text-[11px] font-extrabold text-white hover:bg-[#1FB857]"
+                          >
+                            <MessageCircle className="h-3.5 w-3.5" />
+                            إرسال واتساب
+                          </a>
                         </div>
                       </div>
-                      {rep?.waMeUrl && (
-                        <a
-                          href={rep.waMeUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={() =>
-                            logWaMeQuickSendBackground({
-                              jobType: 'weekly_parent_report',
-                              recipient: rep.targetPhone || 'wa.me',
-                              recipientName: st.full_name,
-                              studentId: st.id,
-                              messageBody: rep.message,
-                            })
-                          }
-                          className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[#25D366] px-2.5 py-1.5 text-[11px] font-extrabold text-white hover:bg-[#1FB857]"
-                        >
-                          <MessageCircle className="h-3.5 w-3.5" />
-                          إرسال واتساب
-                        </a>
+
+                      {isEditingThis && (
+                        <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50/60 p-2">
+                          <select
+                            value={editingRelationValue}
+                            onChange={(e) => setEditingRelationValue(e.target.value)}
+                            className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-bold"
+                          >
+                            <option value="ولي الأمر">ولي الأمر</option>
+                            <option value="الأب">الأب</option>
+                            <option value="الأم">الأم</option>
+                          </select>
+                          <input
+                            type="tel"
+                            dir="ltr"
+                            placeholder="01012345678"
+                            value={editingPhoneValue}
+                            onChange={(e) => setEditingPhoneValue(e.target.value)}
+                            className="flex-1 min-w-[130px] rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-mono-num"
+                          />
+                          <button
+                            type="button"
+                            disabled={savingStudentPhone}
+                            onClick={() => handleSaveStudentParentPhone(st.id)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-800 disabled:opacity-50 cursor-pointer"
+                          >
+                            <Check className="h-3 w-3" />
+                            حفظ
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingStudentPhoneId(null)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
                       )}
                     </div>
                   );
-                })
-              )}
+                });
+              })()}
             </div>
           </div>
 
@@ -1723,9 +2109,11 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
                 {students.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.full_name} ({s.student_code}) —{' '}
-                    {s.parent_whatsapp_linked && s.parent_whatsapp
+                    {s.parent_whatsapp
                       ? `${s.parent_relation || 'ولي الأمر'}: ${s.parent_whatsapp}`
-                      : 'غير مربوط بواتساب ولي الأمر'}
+                      : s.phone
+                      ? `رقم الطالب: ${s.phone}`
+                      : 'غير مربوط برقم واتساب'}
                   </option>
                 ))}
               </select>
@@ -1737,27 +2125,33 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
               >
                 معاينة النص
               </button>
-              {previewStudentId && waMeData?.studentReports?.[Number(previewStudentId)]?.waMeUrl && (
-                <a
-                  href={waMeData.studentReports[Number(previewStudentId)].waMeUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={() => {
-                    const rep = waMeData.studentReports[Number(previewStudentId)];
-                    logWaMeQuickSendBackground({
-                      jobType: 'weekly_parent_report',
-                      recipient: rep.targetPhone || 'wa.me',
-                      recipientName: rep.studentName,
-                      studentId: rep.studentId,
-                      messageBody: rep.message,
-                    });
-                  }}
-                  className="inline-flex items-center justify-center gap-1 rounded-xl bg-[#25D366] px-3.5 py-2 text-xs font-extrabold text-white hover:bg-[#1FB857]"
-                >
-                  <MessageCircle className="h-3.5 w-3.5" />
-                  إرسال واتساب
-                </a>
-              )}
+              {previewStudentId && (() => {
+                const selectedSt = students.find((s) => s.id === Number(previewStudentId));
+                const rep =
+                  waMeData?.studentReports?.[Number(previewStudentId)] ||
+                  (selectedSt ? buildFallbackStudentWeeklyWaMe(selectedSt) : null);
+                if (!rep?.waMeUrl) return null;
+                return (
+                  <a
+                    href={rep.waMeUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => {
+                      logWaMeQuickSendBackground({
+                        jobType: 'weekly_parent_report',
+                        recipient: rep.targetPhone || 'wa.me',
+                        recipientName: selectedSt?.full_name || 'طالب',
+                        studentId: Number(previewStudentId),
+                        messageBody: rep.message,
+                      });
+                    }}
+                    className="inline-flex items-center justify-center gap-1 rounded-xl bg-[#25D366] px-3.5 py-2 text-xs font-extrabold text-white hover:bg-[#1FB857]"
+                  >
+                    <MessageCircle className="h-3.5 w-3.5" />
+                    إرسال واتساب
+                  </a>
+                );
+              })()}
               {!isWaMeActive && (
                 <button
                   type="button"

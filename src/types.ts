@@ -257,6 +257,7 @@ export interface WhatsAppStatusPayload {
   settings: WhatsAppSettings;
   parentStats: {
     linkedStudents: number;
+    reachableStudents?: number;
     totalActiveStudents: number;
   };
   logs: WhatsAppLogItem[];

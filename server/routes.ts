@@ -43,10 +43,13 @@ import {
   fetchSheikhWhatsAppGroups,
   getGreenApiInstanceState,
   getWaMeQuickSendData,
+  getWhatsAppSettings,
   getWhatsAppStatusPayload,
+  hasGreenApiCredentials,
   isValidWhatsAppPhone,
   logWaMeQuickSend,
   logoutAndFetchGreenApiQr,
+  logoutAndRequestGreenApiPairingCode,
   normalizeGreenApiInstanceId,
   normalizeGreenApiUrl,
   normalizeWhatsAppPhone,
@@ -635,6 +638,24 @@ export function registerRoutes(app: Express): void {
 
   app.get('/api/cron/run', publicCronHandler);
   app.post('/api/cron/run', publicCronHandler);
+
+  app.post(
+    '/api/admin/whatsapp/cron-tick',
+    authenticate,
+    requireRoles('sheikh', 'team', 'teacher'),
+    ah(async (req: AuthenticatedRequest, res) => {
+      const autoAbsence = await runAutoAbsenceJob({ forceRun: false });
+      const whatsapp = await runScheduledWhatsAppCron();
+      const canViewWa = req.auth!.role === 'sheikh' || req.auth!.role === 'team';
+      res.json({
+        ok: true,
+        timestamp: new Date().toISOString(),
+        autoAbsence,
+        whatsapp,
+        ...(canViewWa ? await getWhatsAppStatusPayload() : {}),
+      });
+    })
+  );
 
   // ---------------------------------------------------------------------------
   // AUTHENTICATION: SHEIKH, TEACHER, STUDENT, TEAM
@@ -4488,7 +4509,7 @@ export function registerRoutes(app: Express): void {
         );
 
         if (parentPhoneChangedOrLinked) {
-          void sendImmediateDetailedReportToStudent(userId).catch(() => undefined);
+          await sendImmediateDetailedReportToStudent(userId).catch(() => undefined);
         }
       } else if (role === 'teacher') {
         const nextSpec =
@@ -4903,11 +4924,10 @@ export function registerRoutes(app: Express): void {
     authenticate,
     requireRoles('sheikh', 'team'),
     ah(async (req: AuthenticatedRequest, res) => {
-      let phoneToUse = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
+      const body = req.body || {};
+      let phoneToUse = typeof body.phone === 'string' ? body.phone.trim() : '';
+      const waSettings = await getWhatsAppSettings();
       if (!phoneToUse) {
-        const waSettings = await db.get<{ sheikh_phone: string | null }>(
-          'SELECT sheikh_phone FROM whatsapp_settings WHERE id = 1'
-        );
         const sheikhUser = await db.get<{ phone: string | null }>(
           `SELECT phone FROM users WHERE role = 'sheikh' AND status = 'active' ORDER BY id ASC LIMIT 1`
         );
@@ -4917,12 +4937,140 @@ export function registerRoutes(app: Express): void {
         res.status(400).json({ error: 'يرجى إدخال رقم واتساب الشيخ (مثال: 010xxxxxxxx).' });
         return;
       }
+
+      const useGreenApi =
+        body.mode === 'green_api' ||
+        waSettings.connection_mode === 'green_api' ||
+        (isServerlessRuntime() && hasGreenApiCredentials(waSettings));
+
+      if (useGreenApi) {
+        try {
+          let nextGreenUrl =
+            typeof body.green_api_url === 'string' && body.green_api_url.trim()
+              ? body.green_api_url.trim()
+              : String(waSettings.green_api_url || '');
+          if (nextGreenUrl) {
+            nextGreenUrl = await normalizeGreenApiUrl(nextGreenUrl);
+          }
+          let nextGreenId =
+            typeof body.green_api_instance_id === 'string' && body.green_api_instance_id.trim()
+              ? body.green_api_instance_id.trim()
+              : String(waSettings.green_api_instance_id || '');
+          if (nextGreenId) {
+            nextGreenId = normalizeGreenApiInstanceId(nextGreenId);
+          }
+          const nextGreenToken =
+            typeof body.green_api_token === 'string' && body.green_api_token.trim()
+              ? body.green_api_token.trim()
+              : waSettings.green_api_token || null;
+
+          if (!nextGreenUrl || !nextGreenId || !nextGreenToken) {
+            res.status(400).json({
+              error: 'يرجى إدخال وحفظ بيانات بوابة Green-API الثلاثة (apiUrl و idInstance و apiTokenInstance) أولاً.',
+            });
+            return;
+          }
+
+          await db.run(
+            `UPDATE whatsapp_settings SET
+               connection_mode = 'green_api',
+               green_api_url = ?,
+               green_api_instance_id = ?,
+               green_api_token = ?,
+               updated_at = ?
+             WHERE id = 1`,
+            nextGreenUrl,
+            nextGreenId,
+            nextGreenToken,
+            new Date().toISOString()
+          );
+
+          const greenPairRes = await logoutAndRequestGreenApiPairingCode(phoneToUse);
+          const payload = await getWhatsAppStatusPayload();
+          res.json({
+            ...greenPairRes,
+            mode: 'green_api',
+            ...payload,
+          });
+          return;
+        } catch (err) {
+          res.status(400).json({
+            error: err instanceof Error ? err.message : 'تعذر طلب كود ربط الرقم الجديد عبر Green-API.',
+          });
+          return;
+        }
+      }
+
       try {
         const result = await startWhatsAppConnection({ pairingPhone: phoneToUse });
         const payload = await getWhatsAppStatusPayload();
-        res.json({ ok: true, ...result, ...payload });
+        res.json({ ok: true, mode: 'baileys', ...result, ...payload });
       } catch (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : 'تعذر توليد كود ربط الواتساب.' });
+      }
+    })
+  );
+
+  app.post(
+    '/api/admin/whatsapp/green-api/pairing-code',
+    authenticate,
+    requireRoles('sheikh', 'team'),
+    ah(async (req, res) => {
+      try {
+        const body = req.body || {};
+        const phoneToUse = typeof body.phone === 'string' ? body.phone.trim() : '';
+        if (!phoneToUse) {
+          res.status(400).json({ error: 'يرجى إدخال رقم واتساب الشيخ الجديد أولاً.' });
+          return;
+        }
+        const current = await getWhatsAppSettings();
+        let nextGreenUrl =
+          typeof body.green_api_url === 'string' && body.green_api_url.trim()
+            ? body.green_api_url.trim()
+            : String(current.green_api_url || '');
+        if (nextGreenUrl) {
+          nextGreenUrl = await normalizeGreenApiUrl(nextGreenUrl);
+        }
+        let nextGreenId =
+          typeof body.green_api_instance_id === 'string' && body.green_api_instance_id.trim()
+            ? body.green_api_instance_id.trim()
+            : String(current.green_api_instance_id || '');
+        if (nextGreenId) {
+          nextGreenId = normalizeGreenApiInstanceId(nextGreenId);
+        }
+        const nextGreenToken =
+          typeof body.green_api_token === 'string' && body.green_api_token.trim()
+            ? body.green_api_token.trim()
+            : current.green_api_token || null;
+
+        if (!nextGreenUrl || !nextGreenId || !nextGreenToken) {
+          res.status(400).json({
+            error: 'يرجى إدخال بيانات Green-API الثلاثة (apiUrl و idInstance و apiTokenInstance) أولاً.',
+          });
+          return;
+        }
+
+        await db.run(
+          `UPDATE whatsapp_settings SET
+             connection_mode = 'green_api',
+             green_api_url = ?,
+             green_api_instance_id = ?,
+             green_api_token = ?,
+             updated_at = ?
+           WHERE id = 1`,
+          nextGreenUrl,
+          nextGreenId,
+          nextGreenToken,
+          new Date().toISOString()
+        );
+
+        const greenPairRes = await logoutAndRequestGreenApiPairingCode(phoneToUse);
+        const payload = await getWhatsAppStatusPayload();
+        res.json({ ...greenPairRes, mode: 'green_api', ...payload });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'تعذر طلب كود ربط الهاتف عبر Green-API.',
+        });
       }
     })
   );

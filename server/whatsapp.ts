@@ -48,6 +48,7 @@ export interface WhatsAppSettingsRow {
   green_api_url: string | null;
   green_api_instance_id: string | null;
   green_api_token: string | null;
+  cached_groups_json?: string | null;
   updated_at: string;
 }
 
@@ -151,6 +152,10 @@ export function normalizeWhatsAppPhone(raw: string): string {
   if (digits.startsWith('00')) {
     digits = digits.slice(2);
   }
+  // Fix common +20 010... typo -> 2010...
+  if (/^2001[0125]\d{8}$/.test(digits)) {
+    digits = `2${digits.slice(2)}`;
+  }
   // Common Egypt local mobile format: 010/011/012/015xxxxxxxx -> 2010xxxxxxxx
   if (/^01[0125]\d{8}$/.test(digits)) {
     digits = `2${digits}`;
@@ -162,7 +167,9 @@ export function normalizeWhatsAppPhone(raw: string): string {
 
 export function isValidWhatsAppPhone(raw: string): boolean {
   const digits = normalizeWhatsAppPhone(raw);
-  return /^\d{10,15}$/.test(digits);
+  if (!/^\d{10,15}$/.test(digits)) return false;
+  if (/^0+$/.test(digits)) return false;
+  return true;
 }
 
 export function phoneToWhatsAppJid(raw: string): string {
@@ -206,7 +213,15 @@ export function formatGreenApiChatId(targetJidOrPhone: string, isGroup: boolean)
   return `${digits}@c.us`;
 }
 
-type GreenApiMethodName = 'sendMessage' | 'getChats' | 'logout' | 'qr' | 'getStateInstance';
+type GreenApiMethodName =
+  | 'sendMessage'
+  | 'getChats'
+  | 'getContacts'
+  | 'logout'
+  | 'qr'
+  | 'getStateInstance'
+  | 'getWaSettings'
+  | 'getAuthorizationCode';
 
 export function normalizeGreenApiInstanceId(rawId: string): string {
   const cleaned = normalizeArabicDigits(String(rawId || ''))
@@ -734,53 +749,176 @@ export async function startWhatsAppConnection(options?: {
   };
 }
 
+function extractArrayPayload(rawJson: unknown): unknown[] {
+  if (Array.isArray(rawJson)) return rawJson;
+  if (rawJson && typeof rawJson === 'object') {
+    const obj = rawJson as Record<string, unknown>;
+    if (Array.isArray(obj.chats)) return obj.chats;
+    if (Array.isArray(obj.contacts)) return obj.contacts;
+    if (Array.isArray(obj.data)) return obj.data;
+  }
+  return [];
+}
+
+function parseCachedGroupsJson(rawJson: string | null | undefined, savedJid?: string | null, savedName?: string | null): WhatsAppGroupItem[] {
+  const byJid = new Map<string, WhatsAppGroupItem>();
+  if (rawJson) {
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (!item || typeof item !== 'object') continue;
+          const jid = typeof (item as { jid?: unknown }).jid === 'string' ? (item as { jid: string }).jid.trim() : '';
+          if (!jid) continue;
+          const name = typeof (item as { name?: unknown }).name === 'string' && (item as { name: string }).name.trim()
+            ? (item as { name: string }).name.trim()
+            : jid;
+          const participantsCount = Number((item as { participantsCount?: unknown }).participantsCount || 0) || 0;
+          byJid.set(jid, { jid, name, participantsCount });
+        }
+      }
+    } catch {
+      // Ignore invalid cached JSON
+    }
+  }
+  if (savedJid && savedJid.trim() && !byJid.has(savedJid.trim())) {
+    byJid.set(savedJid.trim(), {
+      jid: savedJid.trim(),
+      name: (savedName && savedName.trim()) || savedJid.trim(),
+      participantsCount: 0,
+    });
+  }
+  return Array.from(byJid.values()).sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+}
+
 export async function fetchSheikhWhatsAppGroups(): Promise<WhatsAppGroupItem[]> {
   const settings = await getWhatsAppSettings();
-  if (settings.connection_mode === 'green_api' || settings.connection_mode === 'webhook') {
-    const resolved = await resolveGreenApiMethodUrl(settings, 'getChats');
+  const shouldUseGateway =
+    settings.connection_mode === 'green_api' ||
+    settings.connection_mode === 'webhook' ||
+    (hasGreenApiCredentials(settings) && runtime.connectionState !== 'connected');
+
+  if (shouldUseGateway) {
+    const gatewaySettings: WhatsAppSettingsRow =
+      settings.connection_mode === 'wa_me' && hasGreenApiCredentials(settings)
+        ? { ...settings, connection_mode: 'green_api' }
+        : settings;
+    const resolvedChats = await resolveGreenApiMethodUrl(gatewaySettings, 'getChats');
     const headers: Record<string, string> = {};
-    if (!resolved.isGreenApi && settings.webhook_token) {
-      headers.Authorization = `Bearer ${settings.webhook_token}`;
+    if (!resolvedChats.isGreenApi && gatewaySettings.webhook_token) {
+      headers.Authorization = `Bearer ${gatewaySettings.webhook_token}`;
     }
 
-    const resp = await fetch(resolved.url, {
-      method: 'GET',
-      headers,
-      signal: AbortSignal.timeout(15_000),
-    });
-    if (!resp.ok) {
-      const bodyText = await resp.text().catch(() => '');
-      throw new Error(`تعذر جلب الجروبات من Green-API (${resp.status}): ${bodyText.slice(0, 140)}`);
+    const fetchGroupsSource = async (url: string): Promise<unknown[]> => {
+      const resp = await fetch(url, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (!resp.ok) {
+        const bodyText = await resp.text().catch(() => '');
+        throw new Error(`(${resp.status}) ${bodyText.slice(0, 140)}`);
+      }
+      const rawJson = (await resp.json().catch(() => null)) as unknown;
+      return extractArrayPayload(rawJson);
+    };
+
+    const requests: Array<Promise<unknown[]>> = [fetchGroupsSource(resolvedChats.url)];
+    if (resolvedChats.isGreenApi) {
+      const resolvedContacts = await resolveGreenApiMethodUrl(gatewaySettings, 'getContacts').catch(() => null);
+      if (resolvedContacts) {
+        requests.push(fetchGroupsSource(resolvedContacts.url));
+      }
     }
 
-    const rawJson = (await resp.json().catch(() => null)) as unknown;
-    const chatArray = Array.isArray(rawJson)
-      ? rawJson
-      : rawJson && typeof rawJson === 'object' && Array.isArray((rawJson as { chats?: unknown }).chats)
-      ? ((rawJson as { chats: unknown[] }).chats)
-      : rawJson && typeof rawJson === 'object' && Array.isArray((rawJson as { data?: unknown }).data)
-      ? ((rawJson as { data: unknown[] }).data)
-      : [];
+    const settled = await Promise.allSettled(requests);
+    const allItems: unknown[] = [];
+    const errorMessages: string[] = [];
+    let anySucceeded = false;
 
-    const list: WhatsAppGroupItem[] = chatArray
-      .filter((item): item is Record<string, unknown> => {
-        if (!item || typeof item !== 'object') return false;
-        const id = (item as { id?: unknown }).id;
-        return typeof id === 'string' && id.endsWith('@g.us');
-      })
-      .map((g) => ({
-        jid: String(g.id),
-        name:
-          (typeof g.name === 'string' && g.name.trim()) ||
-          (typeof g.subject === 'string' && g.subject.trim()) ||
-          String(g.id),
-        participantsCount: Number(
-          g.participantsCount || (Array.isArray(g.participants) ? g.participants.length : 0) || 0
-        ),
-      }))
-      .sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+    for (const s of settled) {
+      if (s.status === 'fulfilled') {
+        anySucceeded = true;
+        allItems.push(...s.value);
+      } else {
+        errorMessages.push(s.reason instanceof Error ? s.reason.message : String(s.reason));
+      }
+    }
 
+    if (!anySucceeded) {
+      throw new Error(`تعذر جلب الجروبات من Green-API: ${errorMessages[0] || 'فشل الاتصال'}`);
+    }
+
+    const groupMap = new Map<string, WhatsAppGroupItem>();
+    for (const rawItem of allItems) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const g = rawItem as Record<string, unknown>;
+      const rawId =
+        (typeof g.id === 'string' && g.id) ||
+        (typeof g.chatId === 'string' && g.chatId) ||
+        (typeof g.jid === 'string' && g.jid) ||
+        '';
+      const cleanedId = rawId.trim();
+      const itemType = typeof g.type === 'string' ? g.type.toLowerCase() : '';
+      const isGroupItem = /@g\.us$/i.test(cleanedId) || itemType === 'group';
+      if (!cleanedId || !isGroupItem) continue;
+
+      const jid = /@g\.us$/i.test(cleanedId)
+        ? cleanedId.replace(/@g\.us$/i, '@g.us')
+        : `${cleanedId.replace(/[^\d-]/g, '')}@g.us`;
+      if (!jid || jid === '@g.us') continue;
+
+      const candidateName =
+        (typeof g.name === 'string' && g.name.trim()) ||
+        (typeof g.subject === 'string' && g.subject.trim()) ||
+        (typeof g.contactName === 'string' && g.contactName.trim()) ||
+        (typeof g.formattedName === 'string' && g.formattedName.trim()) ||
+        (typeof g.title === 'string' && g.title.trim()) ||
+        '';
+
+      const participantsCount = Number(
+        g.participantsCount || (Array.isArray(g.participants) ? g.participants.length : 0) || 0
+      );
+
+      const existing = groupMap.get(jid);
+      if (!existing) {
+        groupMap.set(jid, {
+          jid,
+          name: candidateName || jid,
+          participantsCount,
+        });
+      } else {
+        const betterName =
+          existing.name === existing.jid && candidateName
+            ? candidateName
+            : candidateName && existing.name.length < candidateName.length && existing.name === existing.jid
+            ? candidateName
+            : existing.name;
+        groupMap.set(jid, {
+          jid,
+          name: betterName,
+          participantsCount: Math.max(existing.participantsCount, participantsCount),
+        });
+      }
+    }
+
+    if (gatewaySettings.target_group_jid && !groupMap.has(gatewaySettings.target_group_jid)) {
+      groupMap.set(gatewaySettings.target_group_jid, {
+        jid: gatewaySettings.target_group_jid,
+        name: gatewaySettings.target_group_name || gatewaySettings.target_group_jid,
+        participantsCount: 0,
+      });
+    }
+
+    const list = Array.from(groupMap.values()).sort((a, b) => a.name.localeCompare(b.name, 'ar'));
     runtime.groupsCache = list;
+    await db
+      .run(
+        'UPDATE whatsapp_settings SET cached_groups_json = ?, updated_at = ? WHERE id = 1',
+        JSON.stringify(list),
+        new Date().toISOString()
+      )
+      .catch(() => undefined);
     return list;
   }
 
@@ -796,6 +934,13 @@ export async function fetchSheikhWhatsAppGroups(): Promise<WhatsAppGroupItem[]> 
     }))
     .sort((a, b) => a.name.localeCompare(b.name, 'ar'));
   runtime.groupsCache = list;
+  await db
+    .run(
+      'UPDATE whatsapp_settings SET cached_groups_json = ?, updated_at = ? WHERE id = 1',
+      JSON.stringify(list),
+      new Date().toISOString()
+    )
+    .catch(() => undefined);
   return list;
 }
 
@@ -871,13 +1016,19 @@ export async function getWhatsAppStatusPayload() {
      ORDER BY id DESC
      LIMIT 60`
   );
-  const studentsLinkedRow = await db.get<{ linked: number; total: number }>(
+  const studentsLinkedRow = await db.get<{ linked: number; reachable: number; total: number }>(
     `SELECT
       COALESCE(SUM(CASE WHEN parent_whatsapp_linked = 1 AND parent_whatsapp IS NOT NULL AND parent_whatsapp != '' THEN 1 ELSE 0 END), 0) as linked,
+      COALESCE(SUM(CASE WHEN (parent_whatsapp IS NOT NULL AND parent_whatsapp != '') OR (phone IS NOT NULL AND phone != '') THEN 1 ELSE 0 END), 0) as reachable,
       COUNT(*) as total
      FROM users
      WHERE role = 'student' AND status = 'active'`
   );
+
+  const persistedGroups =
+    runtime.groupsCache.length > 0
+      ? runtime.groupsCache
+      : parseCachedGroupsJson(settings.cached_groups_json, settings.target_group_jid, settings.target_group_name);
 
   return {
     runtime: {
@@ -889,7 +1040,7 @@ export async function getWhatsAppStatusPayload() {
       lastError: runtime.lastError,
       serverless: isServerlessRuntime(),
       persistentStorageReady: isPersistentStorageReady(),
-      groups: runtime.groupsCache,
+      groups: persistedGroups,
     },
     settings: {
       id: settings.id,
@@ -914,13 +1065,37 @@ export async function getWhatsAppStatusPayload() {
     },
     parentStats: {
       linkedStudents: Number(studentsLinkedRow?.linked || 0),
+      reachableStudents: Number(studentsLinkedRow?.reachable || 0),
       totalActiveStudents: Number(studentsLinkedRow?.total || 0),
     },
     logs,
   };
 }
 
-export async function getGreenApiInstanceState(): Promise<{ stateInstance: string }> {
+async function fetchGreenApiConnectedPhone(settings: WhatsAppSettingsRow): Promise<string | null> {
+  try {
+    const waResolved = await resolveGreenApiMethodUrl(
+      { ...settings, connection_mode: 'green_api' },
+      'getWaSettings'
+    );
+    const resp = await fetch(waResolved.url, {
+      method: 'GET',
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json().catch(() => null)) as { phone?: unknown } | null;
+    const rawPhone = typeof data?.phone === 'string' || typeof data?.phone === 'number' ? String(data.phone) : '';
+    const cleaned = normalizeWhatsAppPhone(rawPhone);
+    return cleaned && isValidWhatsAppPhone(cleaned) ? cleaned : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getGreenApiInstanceState(): Promise<{
+  stateInstance: string;
+  connectedPhone: string | null;
+}> {
   const settings = await getWhatsAppSettings();
   const resolved = await resolveGreenApiMethodUrl(
     { ...settings, connection_mode: 'green_api' },
@@ -936,11 +1111,59 @@ export async function getGreenApiInstanceState(): Promise<{ stateInstance: strin
   }
   const data = (await resp.json().catch(() => null)) as { stateInstance?: unknown } | null;
   const stateInstance = typeof data?.stateInstance === 'string' ? data.stateInstance : 'unknown';
+  let connectedPhone: string | null = null;
+
   if (stateInstance === 'authorized') {
     runtime.qrCodeDataUrl = null;
+    runtime.pairingCode = null;
     runtime.lastError = null;
+    connectedPhone = await fetchGreenApiConnectedPhone(settings);
+    if (connectedPhone) {
+      runtime.connectedPhone = connectedPhone;
+      if (connectedPhone !== settings.sheikh_phone) {
+        await db
+          .run(
+            'UPDATE whatsapp_settings SET sheikh_phone = ?, updated_at = ? WHERE id = 1',
+            connectedPhone,
+            new Date().toISOString()
+          )
+          .catch(() => undefined);
+      }
+    }
   }
-  return { stateInstance };
+  return { stateInstance, connectedPhone };
+}
+
+async function waitForGreenApiLoggedOutState(settings: WhatsAppSettingsRow): Promise<void> {
+  const greenSettings: WhatsAppSettingsRow = { ...settings, connection_mode: 'green_api' };
+  const logoutResolved = await resolveGreenApiMethodUrl(greenSettings, 'logout');
+  const stateResolved = await resolveGreenApiMethodUrl(greenSettings, 'getStateInstance');
+
+  const logoutResp = await fetch(logoutResolved.url, {
+    method: 'GET',
+    signal: AbortSignal.timeout(8_000),
+  });
+  if (logoutResp.status === 401 || logoutResp.status === 403 || logoutResp.status === 404) {
+    const bodyText = await logoutResp.text().catch(() => '');
+    throw new Error(`فشل التحقق من بيانات Green-API (${logoutResp.status}): ${bodyText.slice(0, 140)}`);
+  }
+
+  for (let i = 0; i < 6; i++) {
+    await new Promise((r) => setTimeout(r, i === 0 ? 700 : 900));
+    const stResp = await fetch(stateResolved.url, {
+      method: 'GET',
+      signal: AbortSignal.timeout(5_000),
+    }).catch(() => null);
+    if (stResp?.ok) {
+      const stData = (await stResp.json().catch(() => null)) as { stateInstance?: unknown } | null;
+      if (stData?.stateInstance === 'notAuthorized') {
+        return;
+      }
+    }
+    if (i === 2) {
+      await fetch(logoutResolved.url, { method: 'GET', signal: AbortSignal.timeout(6_000) }).catch(() => undefined);
+    }
+  }
 }
 
 export async function logoutAndFetchGreenApiQr(): Promise<{
@@ -953,22 +1176,12 @@ export async function logoutAndFetchGreenApiQr(): Promise<{
   const logoutResolved = await resolveGreenApiMethodUrl(greenSettings, 'logout');
   const qrResolved = await resolveGreenApiMethodUrl(greenSettings, 'qr');
 
-  const logoutResp = await fetch(logoutResolved.url, {
-    method: 'GET',
-    signal: AbortSignal.timeout(8_000),
-  });
-  if (logoutResp.status === 401 || logoutResp.status === 403 || logoutResp.status === 404) {
-    const bodyText = await logoutResp.text().catch(() => '');
-    throw new Error(`فشل التحقق من بيانات Green-API (${logoutResp.status}): ${bodyText.slice(0, 140)}`);
-  }
-
-  // Allow Green-API a short moment to reset the previous session before generating a fresh QR
-  await new Promise((r) => setTimeout(r, 600));
+  await waitForGreenApiLoggedOutState(settings);
 
   let qrDataUrl: string | null = null;
   let lastQrError = 'لم يتم استلام رمز QR من بوابة Green-API بعد.';
 
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 6; attempt++) {
     const qrResp = await fetch(qrResolved.url, {
       method: 'GET',
       signal: AbortSignal.timeout(8_000),
@@ -992,7 +1205,7 @@ export async function logoutAndFetchGreenApiQr(): Promise<{
       }
       lastQrError = 'صيغة صورة الـ QR المستلمة من Green-API غير صالحة.';
     } else if (qrJson?.type === 'alreadyLogged') {
-      lastQrError = 'المنشأة لا تزال قيد تسجيل الخروج — يرجى الضغط مرة أخرى بعد ثوانٍ.';
+      lastQrError = 'ما زال الرقم السابق قيد تسجيل الخروج في Green-API — اضغط مرة أخرى بعد ثانيتين.';
       await fetch(logoutResolved.url, { method: 'GET', signal: AbortSignal.timeout(6_000) }).catch(() => undefined);
     } else if (typeof qrJson?.message === 'string' && qrJson.message.trim()) {
       lastQrError = `استجابة Green-API: ${qrJson.message.trim().slice(0, 140)}`;
@@ -1000,7 +1213,7 @@ export async function logoutAndFetchGreenApiQr(): Promise<{
       lastQrError = `تعذر توليد QR من Green-API (${qrResp.status}).`;
     }
 
-    if (attempt < 2) {
+    if (attempt < 5) {
       await new Promise((r) => setTimeout(r, 900));
     }
   }
@@ -1010,6 +1223,8 @@ export async function logoutAndFetchGreenApiQr(): Promise<{
   }
 
   runtime.qrCodeDataUrl = qrDataUrl;
+  runtime.pairingCode = null;
+  runtime.connectedPhone = null;
   runtime.lastError = null;
 
   await logAudit({
@@ -1024,6 +1239,79 @@ export async function logoutAndFetchGreenApiQr(): Promise<{
   return {
     ok: true,
     qrCodeDataUrl: qrDataUrl,
+    stateInstance: 'notAuthorized',
+  };
+}
+
+export async function logoutAndRequestGreenApiPairingCode(rawPhone: string): Promise<{
+  ok: boolean;
+  pairingCode: string;
+  phone: string;
+  stateInstance: string;
+}> {
+  const cleanPhone = normalizeWhatsAppPhone(rawPhone);
+  if (!isValidWhatsAppPhone(cleanPhone)) {
+    throw new Error('رقم هاتف الشيخ غير صالح. أدخل الرقم بكود الدولة أو بصيغة مصرية (مثال: 01012345678 أو 201012345678).');
+  }
+
+  const settings = await getWhatsAppSettings();
+  const greenSettings: WhatsAppSettingsRow = { ...settings, connection_mode: 'green_api' };
+  const authCodeResolved = await resolveGreenApiMethodUrl(greenSettings, 'getAuthorizationCode');
+
+  await db.run(
+    'UPDATE whatsapp_settings SET sheikh_phone = ?, updated_at = ? WHERE id = 1',
+    cleanPhone,
+    new Date().toISOString()
+  );
+
+  await waitForGreenApiLoggedOutState(settings);
+
+  const phoneNumberNumeric = Number(cleanPhone);
+  const resp = await fetch(authCodeResolved.url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      phoneNumber: Number.isSafeInteger(phoneNumberNumeric) ? phoneNumberNumeric : cleanPhone,
+    }),
+    signal: AbortSignal.timeout(12_000),
+  });
+
+  const data = (await resp.json().catch(() => null)) as {
+    status?: unknown;
+    code?: unknown;
+    message?: unknown;
+    error?: unknown;
+  } | null;
+
+  if (!resp.ok || data?.status === false || typeof data?.code !== 'string' || !data.code.trim()) {
+    const rawMsg =
+      (typeof data?.message === 'string' && data.message) ||
+      (typeof data?.error === 'string' && data.error) ||
+      `رمز الاستجابة (${resp.status})`;
+    throw new Error(
+      `تعذر توليد كود ربط الهاتف من Green-API: ${rawMsg.slice(0, 140)} — يمكنك الضغط على «تغيير الرقم / توليد QR جديد» كبديل فوري.`
+    );
+  }
+
+  const pairingCode = data.code.trim();
+  runtime.pairingCode = pairingCode;
+  runtime.qrCodeDataUrl = null;
+  runtime.connectedPhone = null;
+  runtime.lastError = null;
+
+  await logAudit({
+    actorType: 'sheikh',
+    actorLabel: 'بوابة Green-API',
+    action: 'whatsapp_green_api_pairing_code_generated',
+    targetType: 'whatsapp_settings',
+    targetId: 1,
+    details: `تم تسجيل الخروج وطلب كود ربط للرقم الجديد +${cleanPhone} على المنشأة ${settings.green_api_instance_id || ''}`,
+  });
+
+  return {
+    ok: true,
+    pairingCode,
+    phone: cleanPhone,
     stateInstance: 'notAuthorized',
   };
 }
@@ -1088,11 +1376,28 @@ export async function sendWhatsAppMessage(params: {
           chatId: target,
           message: params.message,
         }),
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(12_000),
       });
+      const respText = await resp.text().catch(() => '');
+      let respJson: { idMessage?: unknown; invokeStatus?: { status?: unknown; description?: unknown } } | null = null;
+      if (respText) {
+        try {
+          respJson = JSON.parse(respText);
+        } catch {
+          respJson = null;
+        }
+      }
       if (!resp.ok) {
-        const bodyText = await resp.text().catch(() => '');
-        throw new Error(`فشل الإرسال عبر البوابة (${resp.status}): ${bodyText.slice(0, 140)}`);
+        if (resp.status === 466) {
+          throw new Error(
+            'تم بلوغ الحد الشهري للمحادثات الفردية في خطة Green-API المجانية (466). يمكنك الترقية في Green-API أو استخدام زر «إرسال واتساب» المباشر (wa.me).'
+          );
+        }
+        throw new Error(`فشل الإرسال عبر البوابة (${resp.status}): ${respText.slice(0, 140)}`);
+      }
+      if (respJson?.invokeStatus?.status === 'FAIL') {
+        const desc = typeof respJson.invokeStatus.description === 'string' ? respJson.invokeStatus.description : respText;
+        throw new Error(`رفضت البوابة إرسال الرسالة: ${desc.slice(0, 140)}`);
       }
     } else {
       if (!runtime.sock || runtime.connectionState !== 'connected') {
@@ -1620,53 +1925,121 @@ export async function buildWeeklyStudentReport(studentId: number): Promise<{
   };
 }
 
-export async function getWaMeQuickSendData() {
-  const settings = await getWhatsAppSettings();
-  const dailyAbsence = await buildDailyAbsenceReport(settings);
+interface BuiltStudentReport {
+  student: WeeklyReportStudentRow;
+  studentId: number;
+  studentName: string;
+  studentCode: string;
+  targetPhone: string;
+  phoneSource: 'parent' | 'student' | 'none';
+  parentRelation: string | null;
+  message: string;
+  waMeUrl: string;
+}
 
+async function buildAllWeeklyStudentReportsMap(onlyStudentId?: number): Promise<{
+  students: WeeklyReportStudentRow[];
+  reportsByStudentId: Record<number, BuiltStudentReport>;
+}> {
   const endDate = getCairoDateString();
   const startDate = getDateDaysAgoCairo(6);
 
-  const students = await db.all<WeeklyReportStudentRow>(
-    `SELECT u.id, u.full_name, u.student_code, u.phone, u.parent_whatsapp, u.parent_relation,
-            u.parent_whatsapp_linked, u.is_khatem,
-            g.name as group_name, t.full_name as teacher_name
-     FROM users u
-     LEFT JOIN groups g ON g.id = u.group_id
-     LEFT JOIN users t ON t.id = g.teacher_id
-     WHERE u.role = 'student'
-     ORDER BY u.id ASC`
-  );
+  const students = onlyStudentId
+    ? await db.all<WeeklyReportStudentRow>(
+        `SELECT u.id, u.full_name, u.student_code, u.phone, u.parent_whatsapp, u.parent_relation,
+                u.parent_whatsapp_linked, u.is_khatem,
+                g.name as group_name, t.full_name as teacher_name
+         FROM users u
+         LEFT JOIN groups g ON g.id = u.group_id
+         LEFT JOIN users t ON t.id = g.teacher_id
+         WHERE u.id = ? AND u.role = 'student'`,
+        onlyStudentId
+      )
+    : await db.all<WeeklyReportStudentRow>(
+        `SELECT u.id, u.full_name, u.student_code, u.phone, u.parent_whatsapp, u.parent_relation,
+                u.parent_whatsapp_linked, u.is_khatem,
+                g.name as group_name, t.full_name as teacher_name
+         FROM users u
+         LEFT JOIN groups g ON g.id = u.group_id
+         LEFT JOIN users t ON t.id = g.teacher_id
+         WHERE u.role = 'student'
+         ORDER BY u.id ASC`
+      );
 
-  const balanceRows = await db.all<{ student_id: number; balance: number }>(
-    `SELECT student_id, COALESCE(SUM(amount), 0) as balance
-     FROM points_transactions
-     GROUP BY student_id`
-  );
+  const [balanceRows, weeklyPtsRows, attRowsAll, memRowsAll, wirdRowsAll] = await Promise.all([
+    db.all<{ student_id: number; balance: number }>(
+      onlyStudentId
+        ? `SELECT student_id, COALESCE(SUM(amount), 0) as balance FROM points_transactions WHERE student_id = ? GROUP BY student_id`
+        : `SELECT student_id, COALESCE(SUM(amount), 0) as balance FROM points_transactions GROUP BY student_id`,
+      ...(onlyStudentId ? [onlyStudentId] : [])
+    ),
+    db.all<{ student_id: number; gained: number; deducted: number }>(
+      onlyStudentId
+        ? `SELECT student_id,
+             COALESCE(SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END), 0) as gained,
+             COALESCE(SUM(CASE WHEN amount < 0 THEN ABS(amount) ELSE 0 END), 0) as deducted
+           FROM points_transactions
+           WHERE student_id = ? AND substr(created_at, 1, 10) >= ? AND substr(created_at, 1, 10) <= ?
+           GROUP BY student_id`
+        : `SELECT student_id,
+             COALESCE(SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END), 0) as gained,
+             COALESCE(SUM(CASE WHEN amount < 0 THEN ABS(amount) ELSE 0 END), 0) as deducted
+           FROM points_transactions
+           WHERE substr(created_at, 1, 10) >= ? AND substr(created_at, 1, 10) <= ?
+           GROUP BY student_id`,
+      ...(onlyStudentId ? [onlyStudentId, startDate, endDate] : [startDate, endDate])
+    ),
+    db.all<{ student_id: number; status: string }>(
+      onlyStudentId
+        ? `SELECT student_id, status FROM attendance_records WHERE student_id = ? AND attendance_date >= ? AND attendance_date <= ?`
+        : `SELECT student_id, status FROM attendance_records WHERE attendance_date >= ? AND attendance_date <= ?`,
+      ...(onlyStudentId ? [onlyStudentId, startDate, endDate] : [startDate, endDate])
+    ),
+    db.all<{
+      student_id: number;
+      surah_name: string;
+      pages_count: number;
+      grade: string;
+      recorded_date: string;
+    }>(
+      onlyStudentId
+        ? `SELECT student_id, surah_name, pages_count, grade, recorded_date
+           FROM memorization_records
+           WHERE student_id = ? AND recorded_date >= ? AND recorded_date <= ?
+           ORDER BY recorded_date DESC, id DESC`
+        : `SELECT student_id, surah_name, pages_count, grade, recorded_date
+           FROM memorization_records
+           WHERE recorded_date >= ? AND recorded_date <= ?
+           ORDER BY recorded_date DESC, id DESC`,
+      ...(onlyStudentId ? [onlyStudentId, startDate, endDate] : [startDate, endDate])
+    ),
+    db.all<{
+      student_id: number;
+      wird_type: 'madi' | 'lawh';
+      content_title: string;
+      status: string;
+      grade: string | null;
+      target_date: string;
+    }>(
+      onlyStudentId
+        ? `SELECT student_id, wird_type, content_title, status, grade, target_date
+           FROM student_wirds
+           WHERE student_id = ? AND target_date >= ? AND target_date <= ?
+           ORDER BY target_date DESC, id DESC`
+        : `SELECT student_id, wird_type, content_title, status, grade, target_date
+           FROM student_wirds
+           WHERE target_date >= ? AND target_date <= ?
+           ORDER BY target_date DESC, id DESC`,
+      ...(onlyStudentId ? [onlyStudentId, startDate, endDate] : [startDate, endDate])
+    ),
+  ]);
+
   const balanceMap = new Map<number, number>(balanceRows.map((r) => [r.student_id, Number(r.balance || 0)]));
-
-  const weeklyPtsRows = await db.all<{ student_id: number; gained: number; deducted: number }>(
-    `SELECT student_id,
-       COALESCE(SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END), 0) as gained,
-       COALESCE(SUM(CASE WHEN amount < 0 THEN ABS(amount) ELSE 0 END), 0) as deducted
-     FROM points_transactions
-     WHERE substr(created_at, 1, 10) >= ? AND substr(created_at, 1, 10) <= ?
-     GROUP BY student_id`,
-    startDate,
-    endDate
-  );
   const weeklyPtsMap = new Map<number, { gained: number; deducted: number }>(
     weeklyPtsRows.map((r) => [
       r.student_id,
       { gained: Number(r.gained || 0), deducted: Number(r.deducted || 0) },
     ])
-  );
-
-  const attRowsAll = await db.all<{ student_id: number; status: string }>(
-    `SELECT student_id, status FROM attendance_records
-     WHERE attendance_date >= ? AND attendance_date <= ?`,
-    startDate,
-    endDate
   );
   const attByStudent = new Map<number, Array<{ status: string }>>();
   for (const r of attRowsAll) {
@@ -1674,43 +2047,12 @@ export async function getWaMeQuickSendData() {
     arr.push({ status: r.status });
     attByStudent.set(r.student_id, arr);
   }
-
-  const memRowsAll = await db.all<{
-    student_id: number;
-    surah_name: string;
-    pages_count: number;
-    grade: string;
-    recorded_date: string;
-  }>(
-    `SELECT student_id, surah_name, pages_count, grade, recorded_date
-     FROM memorization_records
-     WHERE recorded_date >= ? AND recorded_date <= ?
-     ORDER BY recorded_date DESC, id DESC`,
-    startDate,
-    endDate
-  );
   const memByStudent = new Map<number, typeof memRowsAll>();
   for (const r of memRowsAll) {
     const arr = memByStudent.get(r.student_id) || [];
     arr.push(r);
     memByStudent.set(r.student_id, arr);
   }
-
-  const wirdRowsAll = await db.all<{
-    student_id: number;
-    wird_type: 'madi' | 'lawh';
-    content_title: string;
-    status: string;
-    grade: string | null;
-    target_date: string;
-  }>(
-    `SELECT student_id, wird_type, content_title, status, grade, target_date
-     FROM student_wirds
-     WHERE target_date >= ? AND target_date <= ?
-     ORDER BY target_date DESC, id DESC`,
-    startDate,
-    endDate
-  );
   const wirdsByStudent = new Map<number, typeof wirdRowsAll>();
   for (const r of wirdRowsAll) {
     const arr = wirdsByStudent.get(r.student_id) || [];
@@ -1718,20 +2060,7 @@ export async function getWaMeQuickSendData() {
     wirdsByStudent.set(r.student_id, arr);
   }
 
-  const studentReports: Record<
-    number,
-    {
-      studentId: number;
-      studentName: string;
-      studentCode: string;
-      targetPhone: string;
-      phoneSource: 'parent' | 'student' | 'none';
-      parentRelation: string | null;
-      message: string;
-      waMeUrl: string;
-    }
-  > = {};
-
+  const reportsByStudentId: Record<number, BuiltStudentReport> = {};
   for (const st of students) {
     const pts = weeklyPtsMap.get(st.id) || { gained: 0, deducted: 0 };
     const message = formatWeeklyStudentReportMessage({
@@ -1756,7 +2085,8 @@ export async function getWaMeQuickSendData() {
       phoneSource = 'student';
     }
 
-    studentReports[st.id] = {
+    reportsByStudentId[st.id] = {
+      student: st,
       studentId: st.id,
       studentName: st.full_name,
       studentCode: st.student_code,
@@ -1765,6 +2095,44 @@ export async function getWaMeQuickSendData() {
       parentRelation: st.parent_relation,
       message,
       waMeUrl: buildWaMeUrl(targetPhone, message),
+    };
+  }
+
+  return { students, reportsByStudentId };
+}
+
+export async function getWaMeQuickSendData() {
+  const settings = await getWhatsAppSettings();
+  const [dailyAbsence, built] = await Promise.all([
+    buildDailyAbsenceReport(settings),
+    buildAllWeeklyStudentReportsMap(),
+  ]);
+
+  const studentReports: Record<
+    number,
+    {
+      studentId: number;
+      studentName: string;
+      studentCode: string;
+      targetPhone: string;
+      phoneSource: 'parent' | 'student' | 'none';
+      parentRelation: string | null;
+      message: string;
+      waMeUrl: string;
+    }
+  > = {};
+
+  for (const [idStr, item] of Object.entries(built.reportsByStudentId)) {
+    const id = Number(idStr);
+    studentReports[id] = {
+      studentId: item.studentId,
+      studentName: item.studentName,
+      studentCode: item.studentCode,
+      targetPhone: item.targetPhone,
+      phoneSource: item.phoneSource,
+      parentRelation: item.parentRelation,
+      message: item.message,
+      waMeUrl: item.waMeUrl,
     };
   }
 
@@ -1803,8 +2171,8 @@ export async function sendImmediateDetailedReportToStudent(studentId: number): P
   error?: string;
   recipient?: string;
 }> {
-  const { student, message } = await buildWeeklyStudentReport(studentId);
-  if (!student.parent_whatsapp || !isValidWhatsAppPhone(student.parent_whatsapp)) {
+  const { student, message, targetPhone } = await buildWeeklyStudentReport(studentId);
+  if (!targetPhone || !isValidWhatsAppPhone(targetPhone)) {
     return { sent: false, error: 'لم يتم تسجيل رقم واتساب صالح للطالب أو ولي الأمر.' };
   }
 
@@ -1814,7 +2182,7 @@ export async function sendImmediateDetailedReportToStudent(studentId: number): P
       : `${student.parent_relation || 'ولي أمر'} ${student.full_name}`;
 
   const res = await sendWhatsAppMessage({
-    targetJidOrPhone: student.parent_whatsapp,
+    targetJidOrPhone: targetPhone,
     isGroup: false,
     message,
     jobType: 'student_instant_report',
@@ -1825,8 +2193,25 @@ export async function sendImmediateDetailedReportToStudent(studentId: number): P
   return {
     sent: res.ok,
     error: res.error,
-    recipient: student.parent_whatsapp,
+    recipient: targetPhone,
   };
+}
+
+function getCairoDayOfWeek(): number {
+  const shortDay = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Africa/Cairo',
+    weekday: 'short',
+  }).format(new Date());
+  const map: Record<string, number> = {
+    Sun: 0,
+    Mon: 1,
+    Tue: 2,
+    Wed: 3,
+    Thu: 4,
+    Fri: 5,
+    Sat: 6,
+  };
+  return map[shortDay] ?? new Date().getDay();
 }
 
 export async function sendWeeklyReportsToParents(options?: {
@@ -1860,12 +2245,20 @@ export async function sendWeeklyReportsToParents(options?: {
         errors: [],
       };
     }
-    const nowDay = new Date(
-      new Date().toLocaleString('en-US', { timeZone: 'Africa/Cairo' })
-    ).getDay();
+    const nowDay = getCairoDayOfWeek();
     const targetDay = Number(settings.weekly_reports_day ?? 5);
     const targetHour = Number(settings.weekly_reports_hour ?? 18);
-    if (nowDay !== targetDay || cairo.hour < targetHour) {
+    const isExactScheduledDayReady = nowDay === targetDay && cairo.hour >= targetHour;
+    const isNextDayCatchup =
+      nowDay === (targetDay + 1) % 7 &&
+      settings.last_weekly_report_week_key !== weekKey &&
+      (() => {
+        const updatedMs = Date.parse(String(settings.updated_at || ''));
+        if (!Number.isFinite(updatedMs)) return true;
+        return Date.now() - updatedMs >= 12 * 60 * 60 * 1000;
+      })();
+
+    if (!isExactScheduledDayReady && !isNextDayCatchup) {
       return {
         executed: false,
         skippedReason: 'لم يحن الموعد الأسبوعي المحدد لإرسال التقارير.',
@@ -1892,51 +2285,125 @@ export async function sendWeeklyReportsToParents(options?: {
   }
 
   const students = options?.onlyStudentId
-    ? await db.all<{ id: number; full_name: string; parent_whatsapp: string | null }>(
-        `SELECT id, full_name, parent_whatsapp FROM users WHERE id = ? AND role = 'student'`,
+    ? await db.all<{
+        id: number;
+        full_name: string;
+        phone: string | null;
+        parent_whatsapp: string | null;
+        parent_relation: string | null;
+      }>(
+        `SELECT id, full_name, phone, parent_whatsapp, parent_relation
+         FROM users WHERE id = ? AND role = 'student'`,
         options.onlyStudentId
       )
-    : await db.all<{ id: number; full_name: string; parent_whatsapp: string | null }>(
-        `SELECT id, full_name, parent_whatsapp FROM users WHERE role = 'student' AND status = 'active' ORDER BY id ASC`
+    : await db.all<{
+        id: number;
+        full_name: string;
+        phone: string | null;
+        parent_whatsapp: string | null;
+        parent_relation: string | null;
+      }>(
+        `SELECT id, full_name, phone, parent_whatsapp, parent_relation
+         FROM users WHERE role = 'student' AND status = 'active' ORDER BY id ASC`
       );
+
+  const built = await buildAllWeeklyStudentReportsMap(options?.onlyStudentId);
 
   let sentCount = 0;
   let failedCount = 0;
   let skippedNoParent = 0;
   const errors: Array<{ studentName: string; error: string }> = [];
 
+  const sendQueue: Array<{
+    st: (typeof students)[number];
+    targetPhone: string;
+    recipientLabel: string;
+    message: string;
+  }> = [];
+
   for (const st of students) {
-    if (!st.parent_whatsapp || !isValidWhatsAppPhone(st.parent_whatsapp)) {
+    const builtReport = built.reportsByStudentId[st.id];
+    const targetPhone =
+      st.parent_whatsapp && isValidWhatsAppPhone(st.parent_whatsapp)
+        ? normalizeWhatsAppPhone(st.parent_whatsapp)
+        : st.phone && isValidWhatsAppPhone(st.phone)
+        ? normalizeWhatsAppPhone(st.phone)
+        : '';
+
+    if (!targetPhone || !builtReport) {
       skippedNoParent++;
       if (options?.onlyStudentId) {
         errors.push({
           studentName: st.full_name,
-          error: 'الطالب لم يقم بربط رقم واتساب ولي الأمر (الأب أو الأم) بعد.',
+          error: 'الطالب لم يقم بربط رقم واتساب صالح لولي الأمر أو الطالب بعد.',
         });
       }
       continue;
     }
 
-    const { message } = await buildWeeklyStudentReport(st.id);
-    const res = await sendWhatsAppMessage({
-      targetJidOrPhone: st.parent_whatsapp,
-      isGroup: false,
-      message,
-      jobType: 'weekly_parent_report',
-      recipientName: `ولي أمر ${st.full_name}`,
-      studentId: st.id,
-    });
+    const recipientLabel =
+      st.parent_relation === 'الطالب نفسه'
+        ? st.full_name
+        : `${st.parent_relation || 'ولي أمر'} ${st.full_name}`;
 
-    if (res.ok) {
-      sentCount++;
-    } else {
-      failedCount++;
-      errors.push({ studentName: st.full_name, error: res.error || 'فشل الإرسال' });
+    sendQueue.push({
+      st,
+      targetPhone,
+      recipientLabel,
+      message: builtReport.message,
+    });
+  }
+
+  const BATCH_SIZE = 4;
+  let fatalGatewayError: string | null = null;
+
+  for (let i = 0; i < sendQueue.length; i += BATCH_SIZE) {
+    if (fatalGatewayError) {
+      for (let j = i; j < sendQueue.length; j++) {
+        failedCount++;
+        if (errors.length < 15) {
+          errors.push({ studentName: sendQueue[j].st.full_name, error: fatalGatewayError });
+        }
+      }
+      break;
     }
 
-    // Gentle pacing between WhatsApp messages
-    if (students.length > 1) {
-      await new Promise((r) => setTimeout(r, 750));
+    const chunk = sendQueue.slice(i, i + BATCH_SIZE);
+    const chunkResults = await Promise.all(
+      chunk.map(async (item) => {
+        const res = await sendWhatsAppMessage({
+          targetJidOrPhone: item.targetPhone,
+          isGroup: false,
+          message: item.message,
+          jobType: 'weekly_parent_report',
+          recipientName: item.recipientLabel,
+          studentId: item.st.id,
+        });
+        return { item, res };
+      })
+    );
+
+    for (const { item, res } of chunkResults) {
+      if (res.ok) {
+        sentCount++;
+      } else {
+        failedCount++;
+        const errMsg = res.error || 'فشل الإرسال';
+        errors.push({ studentName: item.st.full_name, error: errMsg });
+        if (
+          errMsg.includes('(466)') ||
+          errMsg.includes('(401)') ||
+          errMsg.includes('(403)') ||
+          errMsg.includes('wa.me') ||
+          errMsg.includes('غير متصل حالياً')
+        ) {
+          fatalGatewayError = errMsg;
+        }
+      }
+    }
+
+    if (i + BATCH_SIZE < sendQueue.length && !fatalGatewayError) {
+      await new Promise((r) => setTimeout(r, 150));
     }
   }
 
@@ -1953,11 +2420,27 @@ export async function sendWeeklyReportsToParents(options?: {
     actorLabel: options?.actorLabel || 'مجدول التقارير الأسبوعية على الواتساب',
     action: 'whatsapp_weekly_reports_sent',
     targetType: 'whatsapp_weekly',
-    details: `الأسبوع: ${weekKey} | تم الإرسال: ${sentCount} | فشل: ${failedCount} | بدون رقم ولي أمر: ${skippedNoParent}`,
+    details: `الأسبوع: ${weekKey} | تم الإرسال: ${sentCount} | فشل: ${failedCount} | بدون رقم صالح: ${skippedNoParent}`,
   });
 
+  if (failedCount > 0) {
+    await logTechnical(
+      'warn',
+      'whatsapp_weekly_parents',
+      `تعذر إرسال ${failedCount} من تقارير أولياء الأمور`,
+      errors
+        .slice(0, 5)
+        .map((e) => `${e.studentName}: ${e.error}`)
+        .join(' | ')
+    ).catch(() => undefined);
+  }
+
   return {
-    executed: sentCount > 0 || failedCount === 0,
+    executed: sentCount > 0 || (failedCount === 0 && skippedNoParent === 0),
+    skippedReason:
+      sentCount === 0 && failedCount === 0 && skippedNoParent > 0
+        ? 'لم يتم العثور على أرقام واتساب صالحة لأولياء الأمور أو الطلاب.'
+        : undefined,
     weekKey,
     totalEligible: students.length,
     sentCount,

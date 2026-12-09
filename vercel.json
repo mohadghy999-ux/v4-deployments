@@ -8,6 +8,12 @@
       "includeFiles": "server/**"
     }
   },
+  "crons": [
+    {
+      "path": "/api/cron/run",
+      "schedule": "35 6 * * *"
+    }
+  ],
   "headers": [
     {
       "source": "/api/(.*)",

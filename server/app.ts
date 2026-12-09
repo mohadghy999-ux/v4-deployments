@@ -39,12 +39,25 @@ export function createApiApp(): Express {
     process.env.VERCEL || process.env.VERCEL_ENV || process.env.AWS_LAMBDA_FUNCTION_NAME
   );
   if (isServerless) {
-    app.use((_req, _res, next) => {
+    app.use((req, _res, next) => {
+      if (req.path === '/api/cron/run' || req.path === '/api/admin/whatsapp/cron-tick') {
+        next();
+        return;
+      }
       const now = Date.now();
       if (now - lastAutoCheckAt >= 60_000) {
         lastAutoCheckAt = now;
-        runAutoAbsenceJob({ forceRun: false }).catch(() => undefined);
-        runDueWhatsAppJobs().catch(() => undefined);
+        const jobPromise = Promise.allSettled([
+          runAutoAbsenceJob({ forceRun: false }),
+          runDueWhatsAppJobs(),
+        ]);
+        try {
+          const ctxSymbol = Symbol.for('@vercel/request-context');
+          const vercelCtx = (globalThis as Record<symbol, { get?: () => { waitUntil?: (p: Promise<unknown>) => void } }>)[ctxSymbol]?.get?.();
+          vercelCtx?.waitUntil?.(jobPromise);
+        } catch {
+          // Fallback silently if request context waitUntil is unavailable
+        }
       }
       next();
     });

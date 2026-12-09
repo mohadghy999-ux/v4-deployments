@@ -502,6 +502,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return () => window.clearInterval(timer);
   }, [isSheikh, sheikhWaStatus?.runtime.connectionState, loadSheikhWhatsAppStatus]);
 
+  // Periodically tick due scheduled WhatsApp/auto-absence jobs while staff/admin dashboard is open
+  useEffect(() => {
+    let active = true;
+    const tick = () => {
+      if (!active || document.visibilityState === 'hidden') return;
+      void apiRequest<{ ok: boolean; settings?: WhatsAppStatusPayload['settings'] } & Partial<WhatsAppStatusPayload>>(
+        '/api/admin/whatsapp/cron-tick',
+        { method: 'POST' }
+      )
+        .then((res) => {
+          if (active && isSheikh && res?.settings && res?.runtime) {
+            setSheikhWaStatus(res as WhatsAppStatusPayload);
+          }
+        })
+        .catch(() => undefined);
+    };
+    const initialTimer = window.setTimeout(tick, 2500);
+    const interval = window.setInterval(tick, 60_000);
+    return () => {
+      active = false;
+      window.clearTimeout(initialTimer);
+      window.clearInterval(interval);
+    };
+  }, [isSheikh]);
+
   const handleQuickMobileWhatsAppLink = async (e: React.FormEvent) => {
     e.preventDefault();
     setSheikhWaQuickError(null);
