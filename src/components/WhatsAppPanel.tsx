@@ -47,6 +47,9 @@ interface WhatsAppPanelProps {
     parent_whatsapp?: string | null;
     parent_relation?: string | null;
     parent_whatsapp_linked?: number;
+    telegram_chat_id?: string | null;
+    telegram_username?: string | null;
+    telegram_linked_at?: string | null;
   }>;
   defaultSheikhPhone?: string | null;
   initialStatus?: WhatsAppStatusPayload | null;
@@ -137,6 +140,18 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
   const [testPhone, setTestPhone] = useState('');
   const [testText, setTestText] = useState('رسالة تجريبية من منصة مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم.');
 
+  const [telegramBotToken, setTelegramBotToken] = useState('');
+  const [editingTelegramToken, setEditingTelegramToken] = useState(false);
+  const [telegramSheikhChatId, setTelegramSheikhChatId] = useState(
+    initialStatus?.settings.telegram_sheikh_chat_id || ''
+  );
+  const [telegramEnabled, setTelegramEnabled] = useState(
+    initialStatus ? Boolean(initialStatus.settings.telegram_enabled) : false
+  );
+  const [telegramWebhookUrl, setTelegramWebhookUrl] = useState<string | null>(null);
+  const [copiedBotLink, setCopiedBotLink] = useState(false);
+  const [sendingTelegramStudentId, setSendingTelegramStudentId] = useState<number | null>(null);
+
   const applySettingsDraft = useCallback(
     (data: WhatsAppStatusPayload) => {
       setPairingPhone((prev) => prev || data.settings.sheikh_phone || defaultSheikhPhone || '');
@@ -160,6 +175,8 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
       setWebhookUrl(data.settings.webhook_url || '');
       setGreenApiUrl(data.settings.green_api_url || 'https://api.green-api.com');
       setGreenApiInstanceId(data.settings.green_api_instance_id || '');
+      setTelegramSheikhChatId(data.settings.telegram_sheikh_chat_id || '');
+      setTelegramEnabled(Boolean(data.settings.telegram_enabled));
     },
     [defaultSheikhPhone]
   );
@@ -659,6 +676,27 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
               errors?: Array<{ studentName: string; error: string }>;
             } | null;
           };
+          telegram?: {
+            enabled: boolean;
+            configured: boolean;
+            cairoTime: string;
+            skippedReason?: string;
+            dailyAbsence?: {
+              executed: boolean;
+              skippedReason?: string;
+              sheikhSent: boolean;
+              parentAlertsSent: number;
+              failedCount: number;
+              error?: string;
+            } | null;
+            weeklyReports?: {
+              executed: boolean;
+              skippedReason?: string;
+              sentCount: number;
+              failedCount: number;
+              errors?: Array<{ studentName: string; error: string }>;
+            } | null;
+          };
         }
       >('/api/admin/whatsapp/cron-tick', { method: 'POST' });
       if (res.settings && res.runtime) {
@@ -666,36 +704,208 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
         setStatusData(res);
       }
       const w = res.whatsapp;
-      if (!w) {
-        setCronResultSummary('تم فحص الجدولة بنجاح.');
-      } else if (!w.canSend) {
-        setCronResultSummary(`الوقت بتوقيت القاهرة: ${w.cairoTime} · متوقف: ${w.skippedReason || 'الوضع الحالي غير تلقائي'}`);
+      const t = res.telegram;
+      const summaryParts: string[] = [];
+
+      if (w) {
+        if (!w.canSend) {
+          summaryParts.push(`واتساب: ${w.skippedReason || 'الوضع الحالي غير تلقائي'}`);
+        } else {
+          const dailyTxt = w.dailyAbsence?.executed
+            ? 'الغياب اليومي: تم الإرسال ✓'
+            : `الغياب اليومي: ${w.dailyAbsence?.error || w.dailyAbsence?.skippedReason || 'لم يُنفذ'}`;
+          const firstWeeklyErr = w.weeklyReports?.errors?.[0];
+          const weeklyTxt = w.weeklyReports?.executed
+            ? `الأسبوعي: تم إرسال ${w.weeklyReports.sentCount}${
+                w.weeklyReports.failedCount ? ` · فشل ${w.weeklyReports.failedCount}` : ''
+              }`
+            : firstWeeklyErr
+            ? `الأسبوعي: فشل (${firstWeeklyErr.studentName}: ${firstWeeklyErr.error})`
+            : `الأسبوعي: ${w.weeklyReports?.skippedReason || 'في انتظار الموعد'}`;
+          summaryParts.push(`واتساب (${dailyTxt} | ${weeklyTxt})`);
+        }
+      }
+
+      if (t) {
+        if (!t.enabled || !t.configured) {
+          summaryParts.push(`تليجرام: ${t.skippedReason || 'غير مفعل'}`);
+        } else {
+          const tgDaily = t.dailyAbsence?.executed
+            ? `الغياب: تم (الشيخ: ${t.dailyAbsence.sheikhSent ? '✓' : '—'} · أولياء الأمور: ${t.dailyAbsence.parentAlertsSent})`
+            : `الغياب: ${t.dailyAbsence?.error || t.dailyAbsence?.skippedReason || 'لم يُنفذ'}`;
+          const tgWeekly = t.weeklyReports?.executed
+            ? `الأسبوعي: تم إرسال ${t.weeklyReports.sentCount}${
+                t.weeklyReports.failedCount ? ` · فشل ${t.weeklyReports.failedCount}` : ''
+              }`
+            : `الأسبوعي: ${t.weeklyReports?.skippedReason || 'في انتظار الموعد'}`;
+          summaryParts.push(`تليجرام (${tgDaily} | ${tgWeekly})`);
+        }
+      }
+
+      const fullSummary = summaryParts.length > 0 ? summaryParts.join(' — ') : 'تم فحص الجدولة بنجاح.';
+      setCronResultSummary(fullSummary);
+
+      const firstWaErr = w?.weeklyReports?.errors?.[0];
+      const firstTgErr = t?.weeklyReports?.errors?.[0];
+      if (w?.dailyAbsence?.error || firstWaErr || t?.dailyAbsence?.error || firstTgErr) {
+        setError(
+          w?.dailyAbsence?.error ||
+            (firstWaErr ? `${firstWaErr.studentName}: ${firstWaErr.error}` : '') ||
+            t?.dailyAbsence?.error ||
+            (firstTgErr ? `${firstTgErr.studentName}: ${firstTgErr.error}` : '')
+        );
+      } else if (w && !w.canSend && (!t || !t.enabled || !t.configured)) {
         setError(w.skippedReason || 'الوضع الحالي لا يدعم الإرسال التلقائي.');
       } else {
-        const dailyTxt = w.dailyAbsence?.executed
-          ? 'الغياب اليومي: تم الإرسال الآن ✓'
-          : `الغياب اليومي: ${w.dailyAbsence?.error || w.dailyAbsence?.skippedReason || 'لم يُنفذ'}`;
-        const firstWeeklyErr = w.weeklyReports?.errors?.[0];
-        const weeklyTxt = w.weeklyReports?.executed
-          ? `التقرير الأسبوعي للطلاب: تم إرسال ${w.weeklyReports.sentCount}${
-              w.weeklyReports.failedCount ? ` · فشل ${w.weeklyReports.failedCount}` : ''
-            }`
-          : firstWeeklyErr
-          ? `التقرير الأسبوعي للطلاب: فشل (${firstWeeklyErr.studentName}: ${firstWeeklyErr.error})`
-          : `التقرير الأسبوعي للطلاب: ${w.weeklyReports?.skippedReason || 'في انتظار الموعد'}`;
-        const summary = `توقيت القاهرة (${w.cairoTime}) — ${dailyTxt} | ${weeklyTxt}`;
-        setCronResultSummary(summary);
-        if (w.dailyAbsence?.error || firstWeeklyErr) {
-          setError(w.dailyAbsence?.error || `${firstWeeklyErr!.studentName}: ${firstWeeklyErr!.error}`);
-        } else {
-          setNotice(summary);
-        }
+        setNotice(fullSummary);
       }
       onChanged?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر فحص وتشغيل الجدولة.');
     } finally {
       setActionLoading(null);
+    }
+  };
+
+  const handleSaveTelegramSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setActionLoading('telegram_setup');
+    setError(null);
+    setNotice(null);
+    try {
+      const trimmedToken = telegramBotToken.trim();
+      if (!trimmedToken && !statusData?.settings.hasTelegramBotToken) {
+        setError('يرجى إدخال TELEGRAM_BOT_TOKEN أولاً (من @BotFather على تليجرام).');
+        return;
+      }
+      const res = await apiRequest<
+        WhatsAppStatusPayload & {
+          ok: boolean;
+          botUsername: string;
+          botLink: string;
+          webhookUrl: string | null;
+          webhookSet: boolean;
+          webhookWarning?: string;
+        }
+      >('/api/admin/telegram/setup', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(trimmedToken ? { telegram_bot_token: trimmedToken } : {}),
+          telegram_sheikh_chat_id: telegramSheikhChatId.trim(),
+          telegram_enabled: hasTelegramToken ? telegramEnabled : true,
+        }),
+      });
+      setTelegramBotToken('');
+      setEditingTelegramToken(false);
+      if (!hasTelegramToken) {
+        setTelegramEnabled(true);
+      }
+      setTelegramWebhookUrl(res.webhookUrl || null);
+      statusDataRef.current = res;
+      setStatusData(res);
+      applySettingsDraft(res);
+      if (res.webhookSet) {
+        setNotice(
+          `تم تفعيل بوت تليجرام (@${res.botUsername}) وربط Webhook بنجاح! شارك الرابط (${res.botLink}) مع أولياء الأمور.`
+        );
+      } else {
+        setNotice(
+          res.webhookWarning ||
+            `تم التحقق من بوت تليجرام (@${res.botUsername}) وحفظه بنجاح.`
+        );
+      }
+      onChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر تفعيل بوت تليجرام.');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleSendTelegramDailyAbsenceNow = async () => {
+    setActionLoading('tg_daily_now');
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<
+        WhatsAppStatusPayload & {
+          ok: boolean;
+          result: {
+            executed: boolean;
+            skippedReason?: string;
+            sheikhSent: boolean;
+            parentAlertsSent: number;
+            failedCount: number;
+            error?: string;
+          };
+        }
+      >('/api/admin/telegram/send-daily-absence', { method: 'POST' });
+      statusDataRef.current = res;
+      setStatusData(res);
+      const r = res.result;
+      setNotice(
+        `تم إرسال تنبيهات الغياب عبر تليجرام (الشيخ: ${r.sheikhSent ? 'تم الإرسال ✓' : 'غير مربوط'} · تنبيهات أولياء الأمور: ${r.parentAlertsSent}${
+          r.failedCount ? ` · فشل: ${r.failedCount}` : ''
+        }).`
+      );
+      if (r.failedCount > 0 && r.error) {
+        setError(r.error);
+      }
+      onChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر إرسال تقارير الغياب على تليجرام.');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleSendTelegramWeeklyNow = async (singleStudentId?: number) => {
+    setActionLoading(singleStudentId ? 'tg_weekly_single' : 'tg_weekly_all');
+    if (singleStudentId) setSendingTelegramStudentId(singleStudentId);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<
+        WhatsAppStatusPayload & {
+          ok: boolean;
+          result: {
+            executed: boolean;
+            skippedReason?: string;
+            totalLinked: number;
+            sentCount: number;
+            failedCount: number;
+            errors?: Array<{ studentName: string; error: string }>;
+          };
+        }
+      >('/api/admin/telegram/send-weekly', {
+        method: 'POST',
+        body: JSON.stringify(singleStudentId ? { studentId: singleStudentId } : {}),
+      });
+      statusDataRef.current = res;
+      setStatusData(res);
+      const r = res.result;
+      const firstErr = r.errors?.[0];
+      if (r.sentCount === 0) {
+        setError(
+          firstErr
+            ? `${firstErr.studentName}: ${firstErr.error}`
+            : r.skippedReason || 'لا يوجد أولياء أمور مربوطون ببوت تليجرام بعد.'
+        );
+      } else {
+        setNotice(
+          `تم إرسال ${r.sentCount} تقرير أسبوعي على تليجرام بنجاح` +
+            (r.failedCount ? ` · فشل ${r.failedCount}` : '')
+        );
+        if (r.failedCount > 0 && firstErr) {
+          setError(`${firstErr.studentName}: ${firstErr.error}`);
+        }
+      }
+      onChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر الإرسال على تليجرام.');
+    } finally {
+      setActionLoading(null);
+      setSendingTelegramStudentId(null);
     }
   };
 
@@ -998,6 +1208,223 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
     students.filter((s) => s.status === 'active' && Boolean(s.parent_whatsapp || s.phone)).length;
   const activeStudentsCount =
     statusData?.parentStats?.totalActiveStudents ?? students.filter((s) => s.status === 'active').length;
+  const telegramLinkedCount =
+    statusData?.parentStats?.telegramLinkedStudents ??
+    students.filter((s) => s.status === 'active' && Boolean(s.telegram_chat_id)).length;
+  const telegramBotUsername = statusData?.settings.telegram_bot_username || '';
+  const telegramBotLink = telegramBotUsername ? `https://t.me/${telegramBotUsername}` : '';
+  const hasTelegramToken = Boolean(statusData?.settings.hasTelegramBotToken);
+  const isTelegramActive = Boolean(statusData?.settings.telegram_enabled && hasTelegramToken);
+
+  const telegramBotCard = (
+    <div className="rounded-3xl border border-sky-200 bg-gradient-to-l from-sky-50/80 via-white to-cyan-50/40 p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)] space-y-5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="rounded-full bg-[#229ED9] px-3 py-0.5 text-[11px] font-extrabold text-white">
+              بوت تليجرام التلقائي · مجاني 100% ويعمل على Vercel + Neon Postgres
+            </span>
+            {isTelegramActive && telegramBotUsername ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-3 py-0.5 text-[11px] font-extrabold text-emerald-800">
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                مفعل (@{telegramBotUsername})
+              </span>
+            ) : (
+              <span className="rounded-full bg-slate-100 px-3 py-0.5 text-[11px] font-extrabold text-slate-600">
+                غير مفعل بعد
+              </span>
+            )}
+            <span className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-3 py-0.5 text-[11px] font-extrabold text-[#0077A8]">
+              <Users className="h-3.5 w-3.5" />
+              أولياء الأمور المربوطين على تليجرام: {telegramLinkedCount} / {activeStudentsCount}
+            </span>
+          </div>
+          <h3 className="text-base font-extrabold text-slate-900">
+            ربط بوت تليجرام (Telegram Bot) لإرسال تقارير الغياب والتقارير الأسبوعية تلقائياً
+          </h3>
+          <p className="text-xs text-slate-600 leading-relaxed max-w-3xl">
+            أنشئ بوتاً من{' '}
+            <span className="font-mono-num font-bold text-[#0077A8]" dir="ltr">
+              @BotFather
+            </span>{' '}
+            وأدخل رمز التوكن بالأسفل ثم اضغط{' '}
+            <strong className="text-slate-900">«حفظ وتفعيل Webhook البوت»</strong>. سيرسل النظام رابط البوت ليفتحه ولي الأمر ويضغط{' '}
+            <span className="font-mono-num font-bold" dir="ltr">
+              /start
+            </span>{' '}
+            ثم يشارك رقم هاتفه فتربطه المنصة بأبنائه تلقائياً.
+          </p>
+        </div>
+      </div>
+
+      <form onSubmit={handleSaveTelegramSetup} className="space-y-4">
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          <div>
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <label className="block text-xs font-bold text-slate-700">
+                توكن بوت تليجرام (TELEGRAM_BOT_TOKEN)
+              </label>
+              {hasTelegramToken && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-extrabold text-emerald-800">
+                  <CheckCircle2 className="h-3 w-3" />
+                  محفوظ
+                </span>
+              )}
+            </div>
+            {hasTelegramToken && !editingTelegramToken ? (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/60 px-3 py-2">
+                <span className="text-xs font-mono-num tracking-widest text-emerald-900 select-none" dir="ltr">
+                  ••••••••••••••••••••••••••••
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setEditingTelegramToken(true)}
+                  className="shrink-0 rounded-lg border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-bold text-emerald-800 hover:bg-emerald-50 cursor-pointer"
+                >
+                  تغيير التوكن
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="password"
+                  dir="ltr"
+                  placeholder="1234567890:AAHxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                  value={telegramBotToken}
+                  onChange={(e) => setTelegramBotToken(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-mono-num focus:border-[#229ED9] focus:outline-none"
+                />
+                {hasTelegramToken && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTelegramBotToken('');
+                      setEditingTelegramToken(false);
+                    }}
+                    className="shrink-0 rounded-xl border border-slate-200 bg-white px-2.5 py-2.5 text-[11px] font-bold text-slate-600 hover:bg-slate-50 cursor-pointer"
+                  >
+                    إلغاء
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-slate-700 mb-1">
+              معرّف محادثة / جروب الشيخ على تليجرام (اختياري لملخص الغياب اليومي)
+            </label>
+            <input
+              type="text"
+              dir="ltr"
+              placeholder="مثال: 123456789 أو -1001234567890 (أو يربط تلقائياً بمشاركة رقم الشيخ)"
+              value={telegramSheikhChatId}
+              onChange={(e) => setTelegramSheikhChatId(e.target.value)}
+              className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-mono-num focus:border-[#229ED9] focus:outline-none"
+            />
+          </div>
+        </div>
+
+        <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-700 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={telegramEnabled || !hasTelegramToken}
+            onChange={(e) => setTelegramEnabled(e.target.checked)}
+            className="h-4 w-4 accent-[#229ED9]"
+          />
+          <span>تفعيل الإرسال التلقائي عبر بوت تليجرام في المواعيد المجدولة</span>
+        </label>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="submit"
+            disabled={actionLoading === 'telegram_setup'}
+            className="inline-flex items-center justify-center gap-2 rounded-2xl bg-[#229ED9] px-5 py-2.5 text-xs sm:text-sm font-extrabold text-white shadow-xs hover:bg-[#1C88BC] disabled:opacity-50 cursor-pointer"
+          >
+            {actionLoading === 'telegram_setup' ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Send className="h-4 w-4" />
+            )}
+            حفظ وتفعيل Webhook البوت
+          </button>
+
+          {hasTelegramToken && (
+            <>
+              <button
+                type="button"
+                disabled={actionLoading === 'tg_daily_now'}
+                onClick={handleSendTelegramDailyAbsenceNow}
+                className="inline-flex items-center justify-center gap-1.5 rounded-2xl border border-sky-200 bg-white px-4 py-2.5 text-xs font-extrabold text-[#0077A8] hover:bg-sky-50 disabled:opacity-50 cursor-pointer"
+              >
+                {actionLoading === 'tg_daily_now' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Users className="h-3.5 w-3.5" />
+                )}
+                إرسال غياب اليوم عبر تليجرام
+              </button>
+              <button
+                type="button"
+                disabled={actionLoading === 'tg_weekly_all'}
+                onClick={() => handleSendTelegramWeeklyNow()}
+                className="inline-flex items-center justify-center gap-1.5 rounded-2xl bg-emerald-700 px-4 py-2.5 text-xs font-extrabold text-white hover:bg-emerald-800 disabled:opacity-50 cursor-pointer"
+              >
+                {actionLoading === 'tg_weekly_all' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <FileText className="h-3.5 w-3.5" />
+                )}
+                إرسال التقارير الأسبوعية على تليجرام للجميع
+              </button>
+            </>
+          )}
+        </div>
+      </form>
+
+      {telegramBotLink && (
+        <div className="rounded-2xl border border-emerald-200 bg-white p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1 min-w-0">
+            <div className="text-xs font-extrabold text-emerald-950">
+              رابط البوت المباشر لأولياء الأمور (انسخه وأرسله في جروب الواتساب):
+            </div>
+            <div className="font-mono-num text-sm font-extrabold text-[#0077A8] break-all" dir="ltr">
+              {telegramBotLink}
+            </div>
+            <div className="text-[11px] text-slate-500">
+              مسار الـ Webhook المربوط تلقائياً:{' '}
+              <span className="font-mono-num" dir="ltr">
+                {telegramWebhookUrl || `${window.location.origin}/api/telegram/webhook`}
+              </span>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard?.writeText(telegramBotLink).catch(() => undefined);
+                setCopiedBotLink(true);
+                window.setTimeout(() => setCopiedBotLink(false), 2500);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-extrabold text-[#0077A8] hover:bg-sky-100 cursor-pointer"
+            >
+              <Copy className="h-3.5 w-3.5" />
+              {copiedBotLink ? 'تم نسخ الرابط ✓' : 'نسخ رابط البوت'}
+            </button>
+            <a
+              href={telegramBotLink}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#229ED9] px-3.5 py-2 text-xs font-extrabold text-white hover:bg-[#1C88BC]"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              فتح البوت
+            </a>
+          </div>
+        </div>
+      )}
+    </div>
+  );
 
   const cloudGatewayCards = (
     <div className="space-y-6">
@@ -1420,6 +1847,8 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
           </div>
         )}
       </div>
+
+      {telegramBotCard}
 
       {!isDedicatedServer && cloudGatewayCards}
 
@@ -2154,7 +2583,19 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
                     <div key={st.id} className="px-3 py-2.5 text-xs space-y-2">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="min-w-0">
-                          <div className="font-bold text-slate-900 truncate">{st.full_name}</div>
+                          <div className="font-bold text-slate-900 truncate flex flex-wrap items-center gap-1.5">
+                            <span>{st.full_name}</span>
+                            {st.telegram_chat_id ? (
+                              <span className="inline-flex items-center gap-0.5 rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-extrabold text-[#0077A8]">
+                                <CheckCircle2 className="h-2.5 w-2.5" />
+                                تليجرام مربوط{st.telegram_username ? ` (${st.telegram_username})` : ''}
+                              </span>
+                            ) : (
+                              <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-bold text-slate-500">
+                                تليجرام غير مربوط
+                              </span>
+                            )}
+                          </div>
                           <div className="text-[11px] mt-0.5 flex flex-wrap items-center gap-1.5">
                             {parentNorm ? (
                               <span className="text-emerald-700 font-semibold font-mono-num" dir="ltr">
@@ -2178,7 +2619,25 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-1.5 shrink-0">
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={sendingTelegramStudentId === st.id || actionLoading === 'tg_weekly_single'}
+                            onClick={() => handleSendTelegramWeeklyNow(st.id)}
+                            title={
+                              st.telegram_chat_id
+                                ? 'إرسال التقرير المفصل فوراً عبر بوت تليجرام'
+                                : 'اضغط للتجربة — يتطلب ربط ولي الأمر للبوت أولاً'
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg bg-[#229ED9] px-2.5 py-1.5 text-[11px] font-extrabold text-white hover:bg-[#1C88BC] disabled:opacity-50 cursor-pointer"
+                          >
+                            {sendingTelegramStudentId === st.id ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Send className="h-3 w-3" />
+                            )}
+                            إرسال تليجرام
+                          </button>
                           {canUseAutoGateway && rep.targetPhone && (
                             <button
                               type="button"
@@ -2325,6 +2784,15 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
                   إرسال آلي
                 </button>
               )}
+              <button
+                type="button"
+                disabled={!previewStudentId || actionLoading === 'tg_weekly_single'}
+                onClick={() => handleSendTelegramWeeklyNow(Number(previewStudentId))}
+                className="inline-flex items-center justify-center gap-1 rounded-xl bg-[#229ED9] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#1C88BC] disabled:opacity-40 cursor-pointer"
+              >
+                <Send className="h-3.5 w-3.5" />
+                إرسال تليجرام
+              </button>
             </div>
             {previewText && (
               <pre className="whitespace-pre-wrap rounded-xl border border-slate-200 bg-white p-3.5 text-xs leading-relaxed text-slate-800 font-sans">
@@ -2334,10 +2802,10 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
           </div>
         </div>
 
-        {/* Recent WhatsApp Message Log */}
+        {/* Recent WhatsApp & Telegram Message Log */}
         <div className="rounded-3xl border border-slate-100 bg-white p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)] space-y-4">
           <div className="flex items-center justify-between">
-            <h3 className="text-base font-extrabold text-slate-900">سجل رسائل الواتساب المرسلة</h3>
+            <h3 className="text-base font-extrabold text-slate-900">سجل رسائل الواتساب وتليجرام المرسلة</h3>
             <span className="text-xs font-bold text-slate-500 font-mono-num">
               آخر {statusData?.logs.length || 0} رسالة
             </span>
@@ -2345,7 +2813,7 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
 
           {(statusData?.logs.length || 0) === 0 ? (
             <div className="rounded-2xl bg-[#F8FAFC] p-6 text-center text-xs text-slate-500">
-              لم يتم إرسال رسائل واتساب بعد.
+              لم يتم إرسال رسائل بعد.
             </div>
           ) : (
             <div className="max-h-80 overflow-y-auto divide-y divide-slate-100 text-xs">
@@ -2366,9 +2834,17 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
                         {log.job_type === 'daily_absence_group'
                           ? 'غياب يومي (جروب الشيخ)'
                           : log.job_type === 'student_instant_report'
-                          ? 'تقرير تفصيلي فوري للطالب'
+                          ? 'تقرير تفصيلي فوري للطالب (واتساب)'
                           : log.job_type === 'weekly_parent_report'
-                          ? 'تقرير أسبوعي لولي الأمر'
+                          ? 'تقرير أسبوعي لولي الأمر (واتساب)'
+                          : log.job_type === 'telegram_daily_absence_group'
+                          ? 'غياب يومي للشيخ (تليجرام)'
+                          : log.job_type === 'telegram_daily_absence_parent'
+                          ? 'تنبيه غياب لولي الأمر (تليجرام)'
+                          : log.job_type === 'telegram_weekly_parent_report'
+                          ? 'تقرير أسبوعي لولي الأمر (تليجرام)'
+                          : log.job_type === 'telegram_student_instant_report'
+                          ? 'تقرير فوري للطالب (تليجرام)'
                           : 'قائمة اختيار / اختبار'}
                       </span>
                       {log.recipient_name && <span className="text-slate-600">· {log.recipient_name}</span>}

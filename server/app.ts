@@ -4,6 +4,7 @@ import { initDatabase } from './db.ts';
 import { registerRoutes } from './routes.ts';
 import { runAutoAbsenceJob } from './pointsAndAttendance.ts';
 import { runDueWhatsAppJobs } from './whatsapp.ts';
+import { runScheduledTelegramCron } from './telegram.ts';
 
 let initPromise: Promise<void> | null = null;
 let cachedApp: Express | null = null;
@@ -50,7 +51,7 @@ export function createApiApp(): Express {
   );
   if (isServerless) {
     app.use((req, _res, next) => {
-      if (req.path === '/api/cron/run' || req.path === '/api/admin/whatsapp/cron-tick') {
+      if (req.path === '/api/cron/run' || req.path === '/api/admin/whatsapp/cron-tick' || req.path === '/api/telegram/webhook') {
         next();
         return;
       }
@@ -60,6 +61,7 @@ export function createApiApp(): Express {
         const jobPromise = Promise.allSettled([
           runAutoAbsenceJob({ forceRun: false }),
           runDueWhatsAppJobs(),
+          runScheduledTelegramCron(),
         ]);
         try {
           const ctxSymbol = Symbol.for('@vercel/request-context');

@@ -421,6 +421,9 @@ const SQLITE_SCHEMA_SQL = `
     parent_whatsapp TEXT,
     parent_relation TEXT,
     parent_whatsapp_linked INTEGER NOT NULL DEFAULT 0,
+    telegram_chat_id TEXT,
+    telegram_username TEXT,
+    telegram_linked_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
@@ -793,6 +796,13 @@ const SQLITE_SCHEMA_SQL = `
     green_api_instance_id TEXT,
     green_api_token TEXT,
     cached_groups_json TEXT,
+    telegram_bot_token TEXT,
+    telegram_bot_username TEXT,
+    telegram_webhook_secret TEXT,
+    telegram_enabled INTEGER NOT NULL DEFAULT 0,
+    telegram_sheikh_chat_id TEXT,
+    telegram_last_daily_absence_date TEXT,
+    telegram_last_weekly_report_week_key TEXT,
     updated_at TEXT NOT NULL
   );
 
@@ -841,6 +851,9 @@ const POSTGRES_SCHEMA_SQL = `
     parent_whatsapp TEXT,
     parent_relation TEXT,
     parent_whatsapp_linked INTEGER NOT NULL DEFAULT 0,
+    telegram_chat_id TEXT,
+    telegram_username TEXT,
+    telegram_linked_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
@@ -1213,6 +1226,13 @@ const POSTGRES_SCHEMA_SQL = `
     green_api_instance_id TEXT,
     green_api_token TEXT,
     cached_groups_json TEXT,
+    telegram_bot_token TEXT,
+    telegram_bot_username TEXT,
+    telegram_webhook_secret TEXT,
+    telegram_enabled INTEGER NOT NULL DEFAULT 0,
+    telegram_sheikh_chat_id TEXT,
+    telegram_last_daily_absence_date TEXT,
+    telegram_last_weekly_report_week_key TEXT,
     updated_at TEXT NOT NULL
   );
 
@@ -1244,6 +1264,9 @@ export async function initDatabase(): Promise<void> {
       await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS parent_whatsapp TEXT;`);
       await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS parent_relation TEXT;`);
       await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS parent_whatsapp_linked INTEGER NOT NULL DEFAULT 0;`);
+      await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS telegram_chat_id TEXT;`);
+      await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS telegram_username TEXT;`);
+      await client.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS telegram_linked_at TEXT;`);
       await client.query(`ALTER TABLE rewards ADD COLUMN IF NOT EXISTS image_url TEXT;`);
       await client.query(`ALTER TABLE student_device_profiles ADD COLUMN IF NOT EXISTS team_linked INTEGER NOT NULL DEFAULT 0;`);
       await client.query(`ALTER TABLE student_device_profiles ADD COLUMN IF NOT EXISTS team_linked_at TEXT;`);
@@ -1252,6 +1275,13 @@ export async function initDatabase(): Promise<void> {
       await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS green_api_instance_id TEXT;`);
       await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS green_api_token TEXT;`);
       await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS cached_groups_json TEXT;`);
+      await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_bot_token TEXT;`);
+      await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_bot_username TEXT;`);
+      await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_webhook_secret TEXT;`);
+      await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_enabled INTEGER NOT NULL DEFAULT 0;`);
+      await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_sheikh_chat_id TEXT;`);
+      await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_last_daily_absence_date TEXT;`);
+      await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_last_weekly_report_week_key TEXT;`);
       await client.query(`DROP TRIGGER IF EXISTS enforce_max_three_student_accounts ON student_device_accounts;`);
       await client.query(`DROP FUNCTION IF EXISTS check_max_three_student_accounts();`);
 
@@ -1369,6 +1399,15 @@ export async function initDatabase(): Promise<void> {
   if (!userCols.some((c) => c.name === 'parent_whatsapp_linked')) {
     await db.exec(`ALTER TABLE users ADD COLUMN parent_whatsapp_linked INTEGER NOT NULL DEFAULT 0;`);
   }
+  if (!userCols.some((c) => c.name === 'telegram_chat_id')) {
+    await db.exec(`ALTER TABLE users ADD COLUMN telegram_chat_id TEXT;`);
+  }
+  if (!userCols.some((c) => c.name === 'telegram_username')) {
+    await db.exec(`ALTER TABLE users ADD COLUMN telegram_username TEXT;`);
+  }
+  if (!userCols.some((c) => c.name === 'telegram_linked_at')) {
+    await db.exec(`ALTER TABLE users ADD COLUMN telegram_linked_at TEXT;`);
+  }
   const rewardCols = await db.all<{ name: string }>(`PRAGMA table_info(rewards)`);
   if (!rewardCols.some((c) => c.name === 'image_url')) {
     await db.exec(`ALTER TABLE rewards ADD COLUMN image_url TEXT;`);
@@ -1395,6 +1434,27 @@ export async function initDatabase(): Promise<void> {
   }
   if (!waCols.some((c) => c.name === 'cached_groups_json')) {
     await db.exec(`ALTER TABLE whatsapp_settings ADD COLUMN cached_groups_json TEXT;`);
+  }
+  if (!waCols.some((c) => c.name === 'telegram_bot_token')) {
+    await db.exec(`ALTER TABLE whatsapp_settings ADD COLUMN telegram_bot_token TEXT;`);
+  }
+  if (!waCols.some((c) => c.name === 'telegram_bot_username')) {
+    await db.exec(`ALTER TABLE whatsapp_settings ADD COLUMN telegram_bot_username TEXT;`);
+  }
+  if (!waCols.some((c) => c.name === 'telegram_webhook_secret')) {
+    await db.exec(`ALTER TABLE whatsapp_settings ADD COLUMN telegram_webhook_secret TEXT;`);
+  }
+  if (!waCols.some((c) => c.name === 'telegram_enabled')) {
+    await db.exec(`ALTER TABLE whatsapp_settings ADD COLUMN telegram_enabled INTEGER NOT NULL DEFAULT 0;`);
+  }
+  if (!waCols.some((c) => c.name === 'telegram_sheikh_chat_id')) {
+    await db.exec(`ALTER TABLE whatsapp_settings ADD COLUMN telegram_sheikh_chat_id TEXT;`);
+  }
+  if (!waCols.some((c) => c.name === 'telegram_last_daily_absence_date')) {
+    await db.exec(`ALTER TABLE whatsapp_settings ADD COLUMN telegram_last_daily_absence_date TEXT;`);
+  }
+  if (!waCols.some((c) => c.name === 'telegram_last_weekly_report_week_key')) {
+    await db.exec(`ALTER TABLE whatsapp_settings ADD COLUMN telegram_last_weekly_report_week_key TEXT;`);
   }
   const wirdSchema = await db.get<{ sql: string }>(
     `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'student_wirds'`

@@ -216,6 +216,12 @@ export interface WhatsAppSettings {
   green_api_url: string;
   green_api_instance_id: string;
   hasGreenApiToken: boolean;
+  telegram_enabled?: boolean;
+  hasTelegramBotToken?: boolean;
+  telegram_bot_username?: string;
+  telegram_sheikh_chat_id?: string;
+  telegram_last_daily_absence_date?: string | null;
+  telegram_last_weekly_report_week_key?: string | null;
   sheikh_phone: string | null;
   target_group_jid: string | null;
   target_group_name: string | null;
@@ -258,6 +264,7 @@ export interface WhatsAppStatusPayload {
   parentStats: {
     linkedStudents: number;
     reachableStudents?: number;
+    telegramLinkedStudents?: number;
     totalActiveStudents: number;
   };
   logs: WhatsAppLogItem[];

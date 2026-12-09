@@ -21,7 +21,7 @@ import {
 import { getCairoDateString, getCairoHourMinute, normalizeArabicDigits } from './security.ts';
 import { broadcastCommunityEvent } from './realtime.ts';
 
-function formatCairoTime12Ar(hour24: number, minute = 0): string {
+export function formatCairoTime12Ar(hour24: number, minute = 0): string {
   const h24 = ((Math.trunc(Number(hour24)) % 24) + 24) % 24;
   const m = Math.min(59, Math.max(0, Math.trunc(Number(minute) || 0)));
   const isPm = h24 >= 12;
@@ -49,6 +49,13 @@ export interface WhatsAppSettingsRow {
   green_api_instance_id: string | null;
   green_api_token: string | null;
   cached_groups_json?: string | null;
+  telegram_bot_token?: string | null;
+  telegram_bot_username?: string | null;
+  telegram_webhook_secret?: string | null;
+  telegram_enabled?: number;
+  telegram_sheikh_chat_id?: string | null;
+  telegram_last_daily_absence_date?: string | null;
+  telegram_last_weekly_report_week_key?: string | null;
   updated_at: string;
 }
 
@@ -1068,10 +1075,16 @@ export async function getWhatsAppStatusPayload() {
      ORDER BY id DESC
      LIMIT 60`
   );
-  const studentsLinkedRow = await db.get<{ linked: number; reachable: number; total: number }>(
+  const studentsLinkedRow = await db.get<{
+    linked: number;
+    reachable: number;
+    telegram_linked: number;
+    total: number;
+  }>(
     `SELECT
       COALESCE(SUM(CASE WHEN parent_whatsapp_linked = 1 AND parent_whatsapp IS NOT NULL AND parent_whatsapp != '' THEN 1 ELSE 0 END), 0) as linked,
       COALESCE(SUM(CASE WHEN (parent_whatsapp IS NOT NULL AND parent_whatsapp != '') OR (phone IS NOT NULL AND phone != '') THEN 1 ELSE 0 END), 0) as reachable,
+      COALESCE(SUM(CASE WHEN telegram_chat_id IS NOT NULL AND telegram_chat_id != '' THEN 1 ELSE 0 END), 0) as telegram_linked,
       COUNT(*) as total
      FROM users
      WHERE role = 'student' AND status = 'active'`
@@ -1081,6 +1094,11 @@ export async function getWhatsAppStatusPayload() {
     runtime.groupsCache.length > 0
       ? runtime.groupsCache
       : parseCachedGroupsJson(settings.cached_groups_json, settings.target_group_jid, settings.target_group_name);
+
+  const effectiveTelegramToken = Boolean(
+    (settings.telegram_bot_token && settings.telegram_bot_token.trim()) ||
+      (process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_BOT_TOKEN.trim())
+  );
 
   return {
     runtime: {
@@ -1113,11 +1131,18 @@ export async function getWhatsAppStatusPayload() {
       green_api_url: settings.green_api_url || 'https://api.green-api.com',
       green_api_instance_id: settings.green_api_instance_id || '',
       hasGreenApiToken: Boolean(settings.green_api_token),
+      telegram_enabled: Boolean(settings.telegram_enabled),
+      hasTelegramBotToken: effectiveTelegramToken,
+      telegram_bot_username: settings.telegram_bot_username || '',
+      telegram_sheikh_chat_id: settings.telegram_sheikh_chat_id || '',
+      telegram_last_daily_absence_date: settings.telegram_last_daily_absence_date || null,
+      telegram_last_weekly_report_week_key: settings.telegram_last_weekly_report_week_key || null,
       updated_at: settings.updated_at,
     },
     parentStats: {
       linkedStudents: Number(studentsLinkedRow?.linked || 0),
       reachableStudents: Number(studentsLinkedRow?.reachable || 0),
+      telegramLinkedStudents: Number(studentsLinkedRow?.telegram_linked || 0),
       totalActiveStudents: Number(studentsLinkedRow?.total || 0),
     },
     logs,
@@ -1368,8 +1393,16 @@ export async function logoutAndRequestGreenApiPairingCode(rawPhone: string): Pro
   };
 }
 
-async function logWhatsAppMessage(entry: {
-  jobType: 'daily_absence_group' | 'weekly_parent_report' | 'student_instant_report' | 'manual_test';
+export async function logWhatsAppMessage(entry: {
+  jobType:
+    | 'daily_absence_group'
+    | 'weekly_parent_report'
+    | 'student_instant_report'
+    | 'manual_test'
+    | 'telegram_daily_absence_group'
+    | 'telegram_daily_absence_parent'
+    | 'telegram_weekly_parent_report'
+    | 'telegram_student_instant_report';
   recipient: string;
   recipientName?: string | null;
   studentId?: number | null;
@@ -1784,12 +1817,12 @@ export async function sendDailyAbsenceReportToGroup(options?: {
   };
 }
 
-function getDateDaysAgoCairo(daysAgo: number): string {
+export function getDateDaysAgoCairo(daysAgo: number): string {
   const shifted = new Date(Date.now() - daysAgo * 86400_000);
   return getCairoDateString(shifted);
 }
 
-function getCairoWeekKeyForDate(dateStr: string): string {
+export function getCairoWeekKeyForDate(dateStr: string): string {
   const [y, m, d] = dateStr.split('-').map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d));
   const dayNum = dt.getUTCDay() || 7;
@@ -2037,7 +2070,7 @@ interface BuiltStudentReport {
   waMeUrl: string;
 }
 
-async function buildAllWeeklyStudentReportsMap(onlyStudentId?: number): Promise<{
+export async function buildAllWeeklyStudentReportsMap(onlyStudentId?: number): Promise<{
   students: WeeklyReportStudentRow[];
   reportsByStudentId: Record<number, BuiltStudentReport>;
 }> {
@@ -2297,7 +2330,7 @@ export async function sendImmediateDetailedReportToStudent(studentId: number): P
   };
 }
 
-function getCairoDayOfWeek(): number {
+export function getCairoDayOfWeek(): number {
   const shortDay = new Intl.DateTimeFormat('en-US', {
     timeZone: 'Africa/Cairo',
     weekday: 'short',

@@ -62,6 +62,16 @@ import {
   startWhatsAppConnection,
   validateWebhookUrl,
 } from './whatsapp.ts';
+import {
+  configureTelegramBotAndWebhook,
+  handleTelegramWebhookUpdate,
+  runScheduledTelegramCron,
+  sendTelegramDailyAbsenceReports,
+  sendTelegramMessage,
+  sendTelegramWeeklyReportsToParents,
+  getEffectiveTelegramBotToken,
+  verifyTelegramWebhookSecret,
+} from './telegram.ts';
 
 interface AuthContext {
   kind: 'team' | 'user';
@@ -626,13 +636,17 @@ export function registerRoutes(app: Express): void {
     }
 
     const autoAbsence = await runAutoAbsenceJob({ forceRun: false });
-    const whatsapp = await runScheduledWhatsAppCron();
+    const [whatsapp, telegram] = await Promise.all([
+      runScheduledWhatsAppCron(),
+      runScheduledTelegramCron(),
+    ]);
 
     res.json({
       ok: true,
       timestamp: new Date().toISOString(),
       autoAbsence,
       whatsapp,
+      telegram,
     });
   });
 
@@ -640,18 +654,50 @@ export function registerRoutes(app: Express): void {
   app.post('/api/cron/run', publicCronHandler);
 
   app.post(
+    '/api/telegram/webhook',
+    ah(async (req, res) => {
+      const secretHeader =
+        typeof req.headers['x-telegram-bot-api-secret-token'] === 'string'
+          ? req.headers['x-telegram-bot-api-secret-token']
+          : undefined;
+      const valid = await verifyTelegramWebhookSecret(secretHeader);
+      if (!valid) {
+        res.status(401).json({ ok: false, error: 'Unauthorized Telegram webhook request.' });
+        return;
+      }
+
+      try {
+        await handleTelegramWebhookUpdate(req.body);
+      } catch (err) {
+        console.error('Telegram webhook processing error:', err);
+        await logTechnical(
+          'error',
+          'telegram_webhook',
+          'خطأ أثناء معالجة رسالة بوت تليجرام',
+          err instanceof Error ? err.message : String(err)
+        ).catch(() => undefined);
+      }
+      res.json({ ok: true });
+    })
+  );
+
+  app.post(
     '/api/admin/whatsapp/cron-tick',
     authenticate,
     requireRoles('sheikh', 'team', 'teacher'),
     ah(async (req: AuthenticatedRequest, res) => {
       const autoAbsence = await runAutoAbsenceJob({ forceRun: false });
-      const whatsapp = await runScheduledWhatsAppCron();
+      const [whatsapp, telegram] = await Promise.all([
+        runScheduledWhatsAppCron(),
+        runScheduledTelegramCron(),
+      ]);
       const canViewWa = req.auth!.role === 'sheikh' || req.auth!.role === 'team';
       res.json({
         ok: true,
         timestamp: new Date().toISOString(),
         autoAbsence,
         whatsapp,
+        telegram,
         ...(canViewWa ? await getWhatsAppStatusPayload() : {}),
       });
     })
@@ -2777,6 +2823,7 @@ export function registerRoutes(app: Express): void {
           `SELECT u.id, u.student_code, u.full_name, u.phone, u.username, u.status,
                   u.age, u.memorization_level, u.is_khatem, u.group_id, u.must_attend, u.created_at,
                   u.parent_whatsapp, u.parent_relation, u.parent_whatsapp_linked,
+                  u.telegram_chat_id, u.telegram_username, u.telegram_linked_at,
                   g.name as group_name,
                   COALESCE((SELECT SUM(amount) FROM points_transactions pt WHERE pt.student_id = u.id), 0) as points_balance,
                   (SELECT MAX(us.created_at) FROM user_sessions us WHERE us.user_id = u.id) as last_login_at,
@@ -5481,6 +5528,129 @@ export function registerRoutes(app: Express): void {
       });
       if (!sendRes.ok) {
         res.status(400).json({ error: sendRes.error || 'فشل إرسال رسالة الاختبار.' });
+        return;
+      }
+      res.json({ ok: true, ...(await getWhatsAppStatusPayload()) });
+    })
+  );
+
+  // ---------------------------------------------------------------------------
+  // TELEGRAM BOT SETUP, WEBHOOK ACTIVATION & REPORTING
+  // ---------------------------------------------------------------------------
+  app.post(
+    '/api/admin/telegram/setup',
+    authenticate,
+    requireRoles('sheikh', 'team'),
+    ah(async (req: AuthenticatedRequest, res) => {
+      const { telegram_bot_token, telegram_sheikh_chat_id, telegram_enabled } = req.body || {};
+
+      const forwardedProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http')
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+        .split(',')[0]
+        .trim();
+      const safeHost = /^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(rawHost) ? rawHost : '';
+      const requestOrigin = safeHost
+        ? `${forwardedProto === 'https' ? 'https' : 'http'}://${safeHost}`
+        : '';
+      const envAppUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+      const originUrl = requestOrigin.startsWith('https://')
+        ? requestOrigin
+        : envAppUrl.startsWith('https://')
+        ? envAppUrl
+        : requestOrigin || envAppUrl || null;
+
+      try {
+        const result = await configureTelegramBotAndWebhook({
+          botTokenInput: typeof telegram_bot_token === 'string' ? telegram_bot_token : undefined,
+          sheikhChatIdInput:
+            typeof telegram_sheikh_chat_id === 'string' ? telegram_sheikh_chat_id : undefined,
+          enabled: telegram_enabled === undefined ? true : Boolean(telegram_enabled),
+          originUrl,
+          actorLabel: req.auth!.label,
+        });
+        res.json({ ...result, ...(await getWhatsAppStatusPayload()) });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'تعذر حفظ وتفعيل بوت تليجرام.',
+        });
+      }
+    })
+  );
+
+  app.post(
+    '/api/admin/telegram/send-daily-absence',
+    authenticate,
+    requireRoles('sheikh', 'team'),
+    ah(async (req: AuthenticatedRequest, res) => {
+      const result = await sendTelegramDailyAbsenceReports({
+        force: true,
+        actorLabel: req.auth!.label,
+      });
+      if (!result.executed && result.skippedReason) {
+        res.status(400).json({ error: result.error || result.skippedReason });
+        return;
+      }
+      res.json({ ok: true, result, ...(await getWhatsAppStatusPayload()) });
+    })
+  );
+
+  app.post(
+    '/api/admin/telegram/send-weekly',
+    authenticate,
+    requireRoles('sheikh', 'team'),
+    ah(async (req: AuthenticatedRequest, res) => {
+      const studentId = req.body?.studentId ? Number(req.body.studentId) : undefined;
+      const result = await sendTelegramWeeklyReportsToParents({
+        force: true,
+        onlyStudentId: studentId,
+        actorLabel: req.auth!.label,
+      });
+      if (studentId && result.sentCount === 0) {
+        res.status(400).json({
+          error:
+            result.errors[0]?.error ||
+            result.skippedReason ||
+            'تعذر إرسال التقرير عبر تليجرام لولي أمر الطالب.',
+        });
+        return;
+      }
+      res.json({ ok: true, result, ...(await getWhatsAppStatusPayload()) });
+    })
+  );
+
+  app.post(
+    '/api/admin/telegram/test-message',
+    authenticate,
+    requireRoles('sheikh', 'team'),
+    ah(async (req: AuthenticatedRequest, res) => {
+      const { chatId, message } = req.body || {};
+      const settings = await getWhatsAppSettings();
+      const botToken = getEffectiveTelegramBotToken(settings);
+      if (!botToken) {
+        res.status(400).json({ error: 'يرجى حفظ وتفعيل TELEGRAM_BOT_TOKEN أولاً.' });
+        return;
+      }
+      const targetChat =
+        typeof chatId === 'string' && chatId.trim()
+          ? chatId.trim()
+          : (settings.telegram_sheikh_chat_id || '').trim();
+      if (!targetChat) {
+        res.status(400).json({ error: 'يرجى تحديد معرّف محادثة تليجرام المستهدفة.' });
+        return;
+      }
+      const sendRes = await sendTelegramMessage({
+        botToken,
+        chatId: targetChat,
+        text:
+          typeof message === 'string' && message.trim()
+            ? message.trim()
+            : 'رسالة تجريبية من بوت تليجرام لمكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم.',
+      });
+      if (!sendRes.ok) {
+        res.status(400).json({ error: sendRes.error || 'فشل إرسال رسالة الاختبار على تليجرام.' });
         return;
       }
       res.json({ ok: true, ...(await getWhatsAppStatusPayload()) });

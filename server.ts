@@ -7,6 +7,7 @@ import { createApiApp, ensureAppInitialized } from './server/app.ts';
 import { closeDatabase } from './server/db.ts';
 import { setupWebSocket } from './server/realtime.ts';
 import { runAutoAbsenceJob } from './server/pointsAndAttendance.ts';
+import { runScheduledTelegramCron } from './server/telegram.ts';
 import {
   disconnectWhatsApp,
   startWhatsAppScheduler,
@@ -17,6 +18,7 @@ async function bootstrap() {
   await ensureAppInitialized();
   startWhatsAppScheduler(async () => {
     await runAutoAbsenceJob({ forceRun: false });
+    await runScheduledTelegramCron().catch(() => undefined);
   });
   const app = createApiApp();
 

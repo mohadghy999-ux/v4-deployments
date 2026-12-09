@@ -151,6 +151,9 @@ interface AdminOverviewData {
     parent_whatsapp?: string | null;
     parent_relation?: string | null;
     parent_whatsapp_linked?: number;
+    telegram_chat_id?: string | null;
+    telegram_username?: string | null;
+    telegram_linked_at?: string | null;
     created_at: string;
     last_login_at?: string | null;
     active_session_count?: number;
