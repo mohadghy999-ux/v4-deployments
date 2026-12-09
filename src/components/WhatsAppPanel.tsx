@@ -588,12 +588,36 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
       }
 
       const res = await apiRequest<{ groups: WhatsAppGroupItem[] }>('/api/admin/whatsapp/groups');
-      setGroups(res.groups || []);
-      setNotice(
-        res.groups.length > 0
-          ? `تم جلب ${res.groups.length} مجموعة واتساب بنجاح — اختر الجروب المطلوب من القائمة ثم اضغط حفظ.`
-          : 'لم يتم العثور على جروبات واتساب في الحساب. تأكد من أن رقم الواتساب مربوط ومنضم لجروب واحد على الأقل، أو اكتب معرّف الجروب يدوياً.'
-      );
+      const fetchedGroups = Array.isArray(res.groups) ? res.groups : [];
+      setGroups(fetchedGroups);
+      if (fetchedGroups.length > 0) {
+        setNotice(
+          `تم جلب ${fetchedGroups.length} مجموعة واتساب بنجاح — اختر الجروب المطلوب بالأسفل ثم اضغط حفظ.`
+        );
+      } else {
+        let diagError: string | null = null;
+        if (connectionMode === 'green_api' || hasEnteredGreen) {
+          const stateRes = await apiRequest<{ ok: boolean; stateInstance: string; connectedPhone?: string | null }>(
+            '/api/admin/whatsapp/green-api/state'
+          ).catch(() => null);
+          if (stateRes?.stateInstance) {
+            setGreenApiState(stateRes.stateInstance);
+            if (stateRes.connectedPhone) {
+              setGreenApiConnectedPhone(stateRes.connectedPhone);
+            }
+            if (stateRes.stateInstance !== 'authorized') {
+              diagError = `منشأة Green-API غير مربوطة برقم واتساب حالياً (الحالة: ${stateRes.stateInstance}). اضغط «تغيير الرقم / توليد QR جديد» وامسح الرمز لتظهر الجروبات.`;
+            }
+          }
+        }
+        if (diagError) {
+          setError(diagError);
+        } else {
+          setNotice(
+            'لم تعد البوابة أي جروبات بعد — تأكد من وجود جروب واحد على الأقل في تطبيق واتساب، أو أرسل رسالة في الجروب ثم أعد الضغط على «جلب جروبات الواتساب»، أو اكتب معرّف الجروب يدوياً.'
+          );
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر جلب المجموعات.');
     } finally {
@@ -753,11 +777,46 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
     }
   };
 
+  const ensureGreenApiActivatedIfNeeded = async () => {
+    const hasEnteredGreen = Boolean(
+      greenApiUrl.trim() &&
+        greenApiInstanceId.trim() &&
+        (greenApiToken.trim() || statusData?.settings.hasGreenApiToken)
+    );
+    if (!hasEnteredGreen) return;
+    if (
+      statusData?.settings.connection_mode === 'wa_me' ||
+      greenApiToken.trim().length > 0 ||
+      greenApiUrl.trim() !== (statusData?.settings.green_api_url || '').trim() ||
+      greenApiInstanceId.trim() !== (statusData?.settings.green_api_instance_id || '').trim()
+    ) {
+      const updated = await apiRequest<WhatsAppStatusPayload & { ok: boolean }>(
+        '/api/admin/whatsapp/settings',
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            connection_mode: 'green_api',
+            green_api_url: greenApiUrl.trim(),
+            green_api_instance_id: greenApiInstanceId.trim(),
+            ...(greenApiToken.trim() ? { green_api_token: greenApiToken.trim() } : {}),
+          }),
+        }
+      );
+      setGreenApiToken('');
+      setEditingGreenToken(false);
+      setConnectionMode('green_api');
+      statusDataRef.current = updated;
+      setStatusData(updated);
+      applySettingsDraft(updated);
+    }
+  };
+
   const handleSendDailyAbsenceNow = async () => {
     setActionLoading('daily_now');
     setError(null);
     setNotice(null);
     try {
+      await ensureGreenApiActivatedIfNeeded();
       const res = await apiRequest<
         WhatsAppStatusPayload & {
           ok: boolean;
@@ -784,6 +843,7 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
     setError(null);
     setNotice(null);
     try {
+      await ensureGreenApiActivatedIfNeeded();
       const res = await apiRequest<
         WhatsAppStatusPayload & {
           ok: boolean;
@@ -909,6 +969,12 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
   const connState = runtime?.connectionState || 'disconnected';
   const isConnected = connState === 'connected';
   const activeSendingPhone = greenApiConnectedPhone || runtime?.connectedPhone || statusData?.settings.sheikh_phone || null;
+  const hasSavedGreenCreds = Boolean(
+    statusData?.settings.green_api_url &&
+      statusData?.settings.green_api_instance_id &&
+      statusData?.settings.hasGreenApiToken
+  );
+  const canUseAutoGateway = !isWaMeActive || hasSavedGreenCreds || connectionMode === 'green_api';
   const isGreenModeSelected = connectionMode === 'green_api' || savedMode === 'green_api';
   const displayedPairingCode = greenApiPairingCode || runtime?.pairingCode || null;
   const linkedStudentsCount =
@@ -1018,6 +1084,22 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
         {runtime?.lastError && !error && !isWaMeActive && (
           <div className="mt-4 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-semibold text-amber-900">
             تنبيه الاتصال: {runtime.lastError}
+          </div>
+        )}
+        {isWaMeActive && hasSavedGreenCreds && (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+            <div className="font-bold leading-relaxed">
+              بيانات بوابة Green-API محفوظة، لكن وضع الإرسال ما زال مضبوطاً على (wa.me) ولذلك لن يعمل الإرسال التلقائي بالجدولة حتى تفعّل بوابة Green-API.
+            </div>
+            <button
+              type="button"
+              disabled={actionLoading === 'green_save'}
+              onClick={() => void handleSaveGreenApi()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-emerald-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              تفعيل Green-API للإرسال التلقائي الآن
+            </button>
           </div>
         )}
       </div>
@@ -1148,7 +1230,10 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
                 dir="ltr"
                 placeholder="https://api.green-api.com"
                 value={greenApiUrl}
-                onChange={(e) => setGreenApiUrl(e.target.value)}
+                onChange={(e) => {
+                  setGreenApiUrl(e.target.value);
+                  setConnectionMode('green_api');
+                }}
                 className="w-full rounded-xl border border-slate-200 bg-[#F8FAFC] px-3 py-2.5 text-xs font-mono-num focus:border-[#0096D6] focus:bg-white focus:outline-none"
               />
             </div>
@@ -1162,7 +1247,10 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
                 dir="ltr"
                 placeholder="7103123456"
                 value={greenApiInstanceId}
-                onChange={(e) => setGreenApiInstanceId(e.target.value)}
+                onChange={(e) => {
+                  setGreenApiInstanceId(e.target.value);
+                  setConnectionMode('green_api');
+                }}
                 className="w-full rounded-xl border border-slate-200 bg-[#F8FAFC] px-3 py-2.5 text-xs font-mono-num focus:border-[#0096D6] focus:bg-white focus:outline-none"
               />
             </div>
@@ -1202,7 +1290,10 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
                         : 'أدخل apiTokenInstance'
                     }
                     value={greenApiToken}
-                    onChange={(e) => setGreenApiToken(e.target.value)}
+                    onChange={(e) => {
+                      setGreenApiToken(e.target.value);
+                      setConnectionMode('green_api');
+                    }}
                     className="w-full rounded-xl border border-slate-200 bg-[#F8FAFC] px-3 py-2.5 text-xs font-mono-num focus:border-[#0096D6] focus:bg-white focus:outline-none"
                   />
                   {statusData?.settings.hasGreenApiToken && (
@@ -1554,23 +1645,54 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
             </div>
 
             {groups.length > 0 ? (
-              <select
-                value={selectedGroupJid}
-                onChange={(e) => {
-                  const jid = e.target.value;
-                  setSelectedGroupJid(jid);
-                  const found = groups.find((g) => g.jid === jid);
-                  if (found) setSelectedGroupName(found.name);
-                }}
-                className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm"
-              >
-                <option value="">اختر جروب الشيخ من القائمة ({groups.length} جروب)...</option>
-                {groups.map((g) => (
-                  <option key={g.jid} value={g.jid}>
-                    {g.name} {g.participantsCount > 0 ? `(${g.participantsCount} عضو)` : '(جروب واتساب)'}
-                  </option>
-                ))}
-              </select>
+              <div className="space-y-2">
+                <select
+                  value={selectedGroupJid}
+                  onChange={(e) => {
+                    const jid = e.target.value;
+                    setSelectedGroupJid(jid);
+                    const found = groups.find((g) => g.jid === jid);
+                    if (found) setSelectedGroupName(found.name);
+                  }}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                >
+                  <option value="">اختر جروب الشيخ من القائمة ({groups.length} جروب)...</option>
+                  {groups.map((g) => (
+                    <option key={g.jid} value={g.jid}>
+                      {g.name} {g.participantsCount > 0 ? `(${g.participantsCount} عضو)` : '(جروب واتساب)'}
+                    </option>
+                  ))}
+                </select>
+                <div className="max-h-40 overflow-y-auto space-y-1.5 rounded-xl border border-sky-200/80 bg-white p-2">
+                  <div className="text-[11px] font-bold text-slate-500 px-1">
+                    الجروبات المتاحة ({groups.length}) — اضغط لاختيار الجروب:
+                  </div>
+                  {groups.map((g) => {
+                    const isSelected = selectedGroupJid === g.jid;
+                    return (
+                      <button
+                        key={g.jid}
+                        type="button"
+                        onClick={() => {
+                          setSelectedGroupJid(g.jid);
+                          setSelectedGroupName(g.name);
+                        }}
+                        className={`w-full flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-right text-xs transition cursor-pointer ${
+                          isSelected
+                            ? 'border-emerald-400 bg-emerald-50 text-emerald-950 font-extrabold'
+                            : 'border-slate-200 bg-slate-50/70 text-slate-800 hover:bg-sky-50'
+                        }`}
+                      >
+                        <span className="truncate">{g.name}</span>
+                        <span className="shrink-0 font-mono-num text-[10px] text-slate-500" dir="ltr">
+                          {isSelected ? '✓ مختار · ' : ''}
+                          {g.jid}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             ) : (
               <div className="rounded-xl border border-dashed border-sky-200 bg-white/70 px-3 py-2 text-[11px] text-slate-600">
                 لم تظهر الجروبات بعد — اضغط زر <strong>«جلب جروبات الواتساب»</strong> بالأعلى لجلب كل جروباتك من الواتساب، أو اكتب معرّف الجروب بالأسفل.
@@ -1901,7 +2023,7 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
             </div>
           )}
 
-          {!isWaMeActive && (
+          {canUseAutoGateway && (
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <button
                 type="button"
@@ -2016,7 +2138,7 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0">
-                          {!isWaMeActive && rep.targetPhone && (
+                          {canUseAutoGateway && rep.targetPhone && (
                             <button
                               type="button"
                               disabled={sendingSingleStudentId === st.id || actionLoading === 'weekly_single'}
@@ -2152,7 +2274,7 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
                   </a>
                 );
               })()}
-              {!isWaMeActive && (
+              {canUseAutoGateway && (
                 <button
                   type="button"
                   disabled={!previewStudentId || actionLoading === 'weekly_single'}

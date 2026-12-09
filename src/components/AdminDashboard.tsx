@@ -29,6 +29,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Send,
   Settings,
   Shield,
   ShieldCheck,
@@ -314,6 +315,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [sheikhWebhookToken, setSheikhWebhookToken] = useState('');
   const [sheikhWaQuickLoading, setSheikhWaQuickLoading] = useState(false);
   const [sheikhWaQuickError, setSheikhWaQuickError] = useState<string | null>(null);
+  const [autoSendingStudentId, setAutoSendingStudentId] = useState<number | null>(null);
+  const [autoSendingDailyAbsence, setAutoSendingDailyAbsence] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const hasLoadedOverviewRef = useRef(false);
@@ -596,6 +599,77 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setSheikhWaQuickError(err instanceof Error ? err.message : 'تعذر تفعيل وضع wa.me.');
     } finally {
       setSheikhWaQuickLoading(false);
+    }
+  };
+
+  const canAutoSendWa =
+    !isTeacher &&
+    Boolean(
+      sheikhWaStatus &&
+        (sheikhWaStatus.settings.connection_mode !== 'wa_me' ||
+          (sheikhWaStatus.settings.green_api_url &&
+            sheikhWaStatus.settings.green_api_instance_id &&
+            sheikhWaStatus.settings.hasGreenApiToken))
+    );
+
+  const ensureGreenApiActiveIfSaved = async () => {
+    if (
+      sheikhWaStatus?.settings.connection_mode === 'wa_me' &&
+      sheikhWaStatus.settings.green_api_url &&
+      sheikhWaStatus.settings.green_api_instance_id &&
+      sheikhWaStatus.settings.hasGreenApiToken
+    ) {
+      await apiRequest('/api/admin/whatsapp/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({ connection_mode: 'green_api' }),
+      });
+    }
+  };
+
+  const handleAutoSendStudentReport = async (studentId: number, studentName: string) => {
+    setAutoSendingStudentId(studentId);
+    setError(null);
+    setNotice(null);
+    try {
+      await ensureGreenApiActiveIfSaved();
+      const res = await apiRequest<
+        WhatsAppStatusPayload & {
+          ok: boolean;
+          result: { sentCount: number; failedCount: number; errors?: Array<{ studentName: string; error: string }> };
+        }
+      >('/api/admin/whatsapp/send-weekly-reports', {
+        method: 'POST',
+        body: JSON.stringify({ studentId }),
+      });
+      setSheikhWaStatus(res);
+      if (res.result?.sentCount > 0) {
+        showSuccess(`تم إرسال التقرير التفصيلي لولي أمر الطالب ${studentName} آلياً بنجاح.`);
+      } else {
+        setError(res.result?.errors?.[0]?.error || `تعذر إرسال تقرير الطالب ${studentName} آلياً.`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `تعذر إرسال تقرير الطالب ${studentName} آلياً.`);
+    } finally {
+      setAutoSendingStudentId(null);
+    }
+  };
+
+  const handleAutoSendDailyAbsence = async () => {
+    setAutoSendingDailyAbsence(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await ensureGreenApiActiveIfSaved();
+      const res = await apiRequest<WhatsAppStatusPayload & { ok: boolean; result: { absentCount?: number } }>(
+        '/api/admin/whatsapp/send-daily-absence',
+        { method: 'POST' }
+      );
+      setSheikhWaStatus(res);
+      showSuccess(`تم إرسال قائمة الغياب اليومي لجروب الشيخ آلياً (الغائبون: ${res.result?.absentCount ?? 0}).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر إرسال قائمة الغياب اليومي آلياً.');
+    } finally {
+      setAutoSendingDailyAbsence(false);
     }
   };
 
@@ -1916,23 +1990,36 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 </>
                               )}
                             </div>
-                            <a
-                              href={dailyWaUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              onClick={() =>
-                                logWaMeQuickSendBackground({
-                                  jobType: 'daily_absence_group',
-                                  recipient: 'wa.me (قائمة الغياب اليومي)',
-                                  recipientName: 'قائمة الغياب اليومي',
-                                  messageBody: dailyMessage,
-                                })
-                              }
-                              className="inline-flex items-center gap-1.5 rounded-xl bg-[#25D366] px-3.5 py-1.5 text-xs font-extrabold text-white shadow-2xs hover:bg-[#1FB857] whitespace-nowrap"
-                            >
-                              <MessageCircle className="h-3.5 w-3.5" />
-                              إرسال واتساب
-                            </a>
+                            <div className="flex flex-wrap items-center gap-2">
+                              {canAutoSendWa && (
+                                <button
+                                  type="button"
+                                  disabled={autoSendingDailyAbsence}
+                                  onClick={() => void handleAutoSendDailyAbsence()}
+                                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#00A8E8] px-3 py-1.5 text-xs font-extrabold text-white shadow-2xs hover:bg-[#0094CD] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                                >
+                                  <Send className="h-3.5 w-3.5" />
+                                  {autoSendingDailyAbsence ? 'جاري الإرسال...' : 'إرسال آلي للجروب'}
+                                </button>
+                              )}
+                              <a
+                                href={dailyWaUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={() =>
+                                  logWaMeQuickSendBackground({
+                                    jobType: 'daily_absence_group',
+                                    recipient: 'wa.me (قائمة الغياب اليومي)',
+                                    recipientName: 'قائمة الغياب اليومي',
+                                    messageBody: dailyMessage,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1.5 rounded-xl bg-[#25D366] px-3.5 py-1.5 text-xs font-extrabold text-white shadow-2xs hover:bg-[#1FB857] whitespace-nowrap"
+                              >
+                                <MessageCircle className="h-3.5 w-3.5" />
+                                إرسال واتساب
+                              </a>
+                            </div>
                           </div>
                         </div>
                       );
@@ -1998,30 +2085,47 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                             const waMsg = serverRep?.message || fallbackRep.message;
                                             const waTarget = serverRep?.targetPhone || fallbackRep.targetPhone;
                                             return (
-                                              <a
-                                                href={waUrl}
-                                                target="_blank"
-                                                rel="noopener noreferrer"
-                                                onClick={(e) => {
-                                                  e.stopPropagation();
-                                                  logWaMeQuickSendBackground({
-                                                    jobType: 'weekly_parent_report',
-                                                    recipient: waTarget || 'wa.me',
-                                                    recipientName: st.full_name,
-                                                    studentId: st.id,
-                                                    messageBody: waMsg,
-                                                  });
-                                                }}
-                                                title={
-                                                  waTarget
-                                                    ? `إرسال التقرير الأسبوعي عبر واتساب (+${waTarget})`
-                                                    : 'فتح واتساب برسالة التقرير الأسبوعي'
-                                                }
-                                                className="inline-flex items-center gap-1 rounded-lg bg-[#25D366] px-2.5 py-1 text-[11px] font-extrabold text-white shadow-2xs hover:bg-[#1FB857] whitespace-nowrap"
-                                              >
-                                                <MessageCircle className="h-3 w-3" />
-                                                إرسال واتساب
-                                              </a>
+                                              <div className="inline-flex items-center gap-1">
+                                                {canAutoSendWa && waTarget && (
+                                                  <button
+                                                    type="button"
+                                                    disabled={autoSendingStudentId === st.id}
+                                                    onClick={(e) => {
+                                                      e.stopPropagation();
+                                                      void handleAutoSendStudentReport(st.id, st.full_name);
+                                                    }}
+                                                    title={`إرسال التقرير آلياً لولي أمر ${st.full_name} (+${waTarget})`}
+                                                    className="inline-flex items-center gap-1 rounded-lg bg-[#00A8E8] px-2 py-1 text-[11px] font-extrabold text-white shadow-2xs hover:bg-[#0094CD] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                                                  >
+                                                    <Send className="h-3 w-3" />
+                                                    {autoSendingStudentId === st.id ? 'جاري...' : 'إرسال آلي'}
+                                                  </button>
+                                                )}
+                                                <a
+                                                  href={waUrl}
+                                                  target="_blank"
+                                                  rel="noopener noreferrer"
+                                                  onClick={(e) => {
+                                                    e.stopPropagation();
+                                                    logWaMeQuickSendBackground({
+                                                      jobType: 'weekly_parent_report',
+                                                      recipient: waTarget || 'wa.me',
+                                                      recipientName: st.full_name,
+                                                      studentId: st.id,
+                                                      messageBody: waMsg,
+                                                    });
+                                                  }}
+                                                  title={
+                                                    waTarget
+                                                      ? `إرسال التقرير الأسبوعي عبر واتساب (+${waTarget})`
+                                                      : 'فتح واتساب برسالة التقرير الأسبوعي'
+                                                  }
+                                                  className="inline-flex items-center gap-1 rounded-lg bg-[#25D366] px-2.5 py-1 text-[11px] font-extrabold text-white shadow-2xs hover:bg-[#1FB857] whitespace-nowrap"
+                                                >
+                                                  <MessageCircle className="h-3 w-3" />
+                                                  إرسال واتساب
+                                                </a>
+                                              </div>
                                             );
                                           })()}
                                           {pendingCount > 0 && (

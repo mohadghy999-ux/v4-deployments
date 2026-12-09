@@ -791,6 +791,70 @@ function parseCachedGroupsJson(rawJson: string | null | undefined, savedJid?: st
   return Array.from(byJid.values()).sort((a, b) => a.name.localeCompare(b.name, 'ar'));
 }
 
+function extractGroupItemsFromRaw(allItems: unknown[], existingMap: Map<string, WhatsAppGroupItem>): void {
+  for (const rawItem of allItems) {
+    if (!rawItem || typeof rawItem !== 'object') continue;
+    const g = rawItem as Record<string, unknown>;
+    const rawId =
+      (typeof g.id === 'string' && g.id) ||
+      (typeof g.chatId === 'string' && g.chatId) ||
+      (typeof g.jid === 'string' && g.jid) ||
+      (typeof g.newChatId === 'string' && g.newChatId) ||
+      '';
+    const cleanedId = rawId.trim();
+    const itemType = typeof g.type === 'string' ? g.type.toLowerCase().trim() : '';
+    const isGroupItem = /@g\.us$/i.test(cleanedId) || itemType === 'group';
+    if (!cleanedId || !isGroupItem) continue;
+
+    const jid = /@g\.us$/i.test(cleanedId)
+      ? cleanedId.replace(/@g\.us$/i, '@g.us')
+      : `${cleanedId.replace(/[^\d-]/g, '')}@g.us`;
+    if (!jid || jid === '@g.us') continue;
+
+    const candidateName =
+      (typeof g.name === 'string' && g.name.trim()) ||
+      (typeof g.subject === 'string' && g.subject.trim()) ||
+      (typeof g.contactName === 'string' && g.contactName.trim()) ||
+      (typeof g.formattedName === 'string' && g.formattedName.trim()) ||
+      (typeof g.title === 'string' && g.title.trim()) ||
+      '';
+
+    const participantsCount = Number(
+      g.participantsCount || (Array.isArray(g.participants) ? g.participants.length : 0) || 0
+    );
+
+    const existing = existingMap.get(jid);
+    if (!existing) {
+      existingMap.set(jid, {
+        jid,
+        name: candidateName || jid,
+        participantsCount,
+      });
+    } else {
+      const betterName =
+        existing.name === existing.jid && candidateName
+          ? candidateName
+          : candidateName && existing.name === existing.jid
+          ? candidateName
+          : existing.name;
+      existingMap.set(jid, {
+        jid,
+        name: betterName,
+        participantsCount: Math.max(existing.participantsCount, participantsCount),
+      });
+    }
+  }
+}
+
+async function fetchWithRateLimitRetry(url: string, init: RequestInit): Promise<Response> {
+  let resp = await fetch(url, init);
+  if (resp.status === 429) {
+    await new Promise((r) => setTimeout(r, 900));
+    resp = await fetch(url, init);
+  }
+  return resp;
+}
+
 export async function fetchSheikhWhatsAppGroups(): Promise<WhatsAppGroupItem[]> {
   const settings = await getWhatsAppSettings();
   const shouldUseGateway =
@@ -809,97 +873,75 @@ export async function fetchSheikhWhatsAppGroups(): Promise<WhatsAppGroupItem[]> 
       headers.Authorization = `Bearer ${gatewaySettings.webhook_token}`;
     }
 
+    if (resolvedChats.isGreenApi) {
+      const stateResolved = await resolveGreenApiMethodUrl(gatewaySettings, 'getStateInstance');
+      const stateResp = await fetchWithRateLimitRetry(stateResolved.url, {
+        method: 'GET',
+        signal: AbortSignal.timeout(7_000),
+      }).catch(() => null);
+      if (stateResp && stateResp.ok) {
+        const stateJson = (await stateResp.json().catch(() => null)) as { stateInstance?: unknown } | null;
+        const st = typeof stateJson?.stateInstance === 'string' ? stateJson.stateInstance : '';
+        if (st && st !== 'authorized') {
+          throw new Error(
+            `منشأة Green-API غير مربوطة برقم واتساب حالياً (الحالة: ${st}). اضغط «تغيير الرقم / توليد QR جديد» وامسح الرمز من الهاتف لتظهر الجروبات.`
+          );
+        }
+      } else if (stateResp && (stateResp.status === 401 || stateResp.status === 403 || stateResp.status === 404)) {
+        const bodyText = await stateResp.text().catch(() => '');
+        throw new Error(
+          `بيانات Green-API غير صحيحة أو منتهية (${stateResp.status}): ${bodyText.slice(0, 120)}`
+        );
+      }
+    }
+
     const fetchGroupsSource = async (url: string): Promise<unknown[]> => {
-      const resp = await fetch(url, {
+      const resp = await fetchWithRateLimitRetry(url, {
         method: 'GET',
         headers,
         signal: AbortSignal.timeout(12_000),
       });
       if (!resp.ok) {
         const bodyText = await resp.text().catch(() => '');
+        if (resp.status === 429) {
+          throw new Error('(429) تم إرسال طلبات متتالية سريعة لبوابة Green-API — انتظر لحظة ثم أعد المحاولة.');
+        }
         throw new Error(`(${resp.status}) ${bodyText.slice(0, 140)}`);
       }
       const rawJson = (await resp.json().catch(() => null)) as unknown;
       return extractArrayPayload(rawJson);
     };
 
-    const requests: Array<Promise<unknown[]>> = [fetchGroupsSource(resolvedChats.url)];
-    if (resolvedChats.isGreenApi) {
-      const resolvedContacts = await resolveGreenApiMethodUrl(gatewaySettings, 'getContacts').catch(() => null);
-      if (resolvedContacts) {
-        requests.push(fetchGroupsSource(resolvedContacts.url));
-      }
-    }
-
-    const settled = await Promise.allSettled(requests);
-    const allItems: unknown[] = [];
+    const groupMap = new Map<string, WhatsAppGroupItem>();
     const errorMessages: string[] = [];
     let anySucceeded = false;
 
-    for (const s of settled) {
-      if (s.status === 'fulfilled') {
-        anySucceeded = true;
-        allItems.push(...s.value);
-      } else {
-        errorMessages.push(s.reason instanceof Error ? s.reason.message : String(s.reason));
+    if (resolvedChats.isGreenApi) {
+      // Query getContacts?group=true first sequentially (returns only WhatsApp groups quickly without 429 burst)
+      const resolvedContacts = await resolveGreenApiMethodUrl(gatewaySettings, 'getContacts').catch(() => null);
+      if (resolvedContacts) {
+        try {
+          const contactsGroupUrl = `${resolvedContacts.url}${resolvedContacts.url.includes('?') ? '&' : '?'}group=true`;
+          const contactGroups = await fetchGroupsSource(contactsGroupUrl);
+          anySucceeded = true;
+          extractGroupItemsFromRaw(contactGroups, groupMap);
+        } catch (err) {
+          errorMessages.push(err instanceof Error ? err.message : String(err));
+        }
+        await new Promise((r) => setTimeout(r, 320));
       }
     }
 
-    if (!anySucceeded) {
+    try {
+      const chats = await fetchGroupsSource(resolvedChats.url);
+      anySucceeded = true;
+      extractGroupItemsFromRaw(chats, groupMap);
+    } catch (err) {
+      errorMessages.push(err instanceof Error ? err.message : String(err));
+    }
+
+    if (!anySucceeded || (groupMap.size === 0 && errorMessages.length > 0)) {
       throw new Error(`تعذر جلب الجروبات من Green-API: ${errorMessages[0] || 'فشل الاتصال'}`);
-    }
-
-    const groupMap = new Map<string, WhatsAppGroupItem>();
-    for (const rawItem of allItems) {
-      if (!rawItem || typeof rawItem !== 'object') continue;
-      const g = rawItem as Record<string, unknown>;
-      const rawId =
-        (typeof g.id === 'string' && g.id) ||
-        (typeof g.chatId === 'string' && g.chatId) ||
-        (typeof g.jid === 'string' && g.jid) ||
-        '';
-      const cleanedId = rawId.trim();
-      const itemType = typeof g.type === 'string' ? g.type.toLowerCase() : '';
-      const isGroupItem = /@g\.us$/i.test(cleanedId) || itemType === 'group';
-      if (!cleanedId || !isGroupItem) continue;
-
-      const jid = /@g\.us$/i.test(cleanedId)
-        ? cleanedId.replace(/@g\.us$/i, '@g.us')
-        : `${cleanedId.replace(/[^\d-]/g, '')}@g.us`;
-      if (!jid || jid === '@g.us') continue;
-
-      const candidateName =
-        (typeof g.name === 'string' && g.name.trim()) ||
-        (typeof g.subject === 'string' && g.subject.trim()) ||
-        (typeof g.contactName === 'string' && g.contactName.trim()) ||
-        (typeof g.formattedName === 'string' && g.formattedName.trim()) ||
-        (typeof g.title === 'string' && g.title.trim()) ||
-        '';
-
-      const participantsCount = Number(
-        g.participantsCount || (Array.isArray(g.participants) ? g.participants.length : 0) || 0
-      );
-
-      const existing = groupMap.get(jid);
-      if (!existing) {
-        groupMap.set(jid, {
-          jid,
-          name: candidateName || jid,
-          participantsCount,
-        });
-      } else {
-        const betterName =
-          existing.name === existing.jid && candidateName
-            ? candidateName
-            : candidateName && existing.name.length < candidateName.length && existing.name === existing.jid
-            ? candidateName
-            : existing.name;
-        groupMap.set(jid, {
-          jid,
-          name: betterName,
-          participantsCount: Math.max(existing.participantsCount, participantsCount),
-        });
-      }
     }
 
     if (gatewaySettings.target_group_jid && !groupMap.has(gatewaySettings.target_group_jid)) {
@@ -1369,7 +1411,7 @@ export async function sendWhatsAppMessage(params: {
       if (!resolved.isGreenApi && settings.webhook_token) {
         headers.Authorization = `Bearer ${settings.webhook_token}`;
       }
-      const resp = await fetch(resolved.url, {
+      const resp = await fetchWithRateLimitRetry(resolved.url, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -1379,7 +1421,13 @@ export async function sendWhatsAppMessage(params: {
         signal: AbortSignal.timeout(12_000),
       });
       const respText = await resp.text().catch(() => '');
-      let respJson: { idMessage?: unknown; invokeStatus?: { status?: unknown; description?: unknown } } | null = null;
+      let respJson: {
+        idMessage?: unknown;
+        invokeStatus?: { status?: unknown; description?: unknown };
+        correspondentsStatus?: { status?: unknown; description?: unknown };
+        error?: unknown;
+        message?: unknown;
+      } | null = null;
       if (respText) {
         try {
           respJson = JSON.parse(respText);
@@ -1387,17 +1435,56 @@ export async function sendWhatsAppMessage(params: {
           respJson = null;
         }
       }
+      const invokeSt = typeof respJson?.invokeStatus?.status === 'string'
+        ? respJson.invokeStatus.status.toUpperCase()
+        : '';
+      const corrSt = typeof respJson?.correspondentsStatus?.status === 'string'
+        ? respJson.correspondentsStatus.status.toUpperCase()
+        : '';
+      const isQuotaExceeded =
+        resp.status === 466 ||
+        invokeSt === 'QUOTE_EXCEEDED' ||
+        corrSt === 'QUOTE_EXCEEDED' ||
+        /quote_exceeded|monthly quota/i.test(respText);
+
+      if (isQuotaExceeded) {
+        throw new Error(
+          'تم بلوغ الحد الشهري للمحادثات في خطة Green-API المجانية (3 محادثات شهرياً — رمز 466 / QUOTE_EXCEEDED). يرجى الترقية في Green-API أو استخدام زر «إرسال واتساب» المباشر (wa.me).'
+        );
+      }
+
       if (!resp.ok) {
-        if (resp.status === 466) {
+        if (resp.status === 429) {
           throw new Error(
-            'تم بلوغ الحد الشهري للمحادثات الفردية في خطة Green-API المجانية (466). يمكنك الترقية في Green-API أو استخدام زر «إرسال واتساب» المباشر (wa.me).'
+            'تم بلوغ حد سرعة الإرسال المؤقت في Green-API (429). حاول مجدداً بعد لحظات.'
+          );
+        }
+        if (/not\s*authorized/i.test(respText)) {
+          throw new Error(
+            'منشأة Green-API غير مربوطة برقم واتساب حالياً (notAuthorized). اضغط «تغيير الرقم / توليد QR جديد» وامسح الرمز أولاً.'
+          );
+        }
+        if (resp.status === 400 && /chatid|exists|phone|number/i.test(respText)) {
+          throw new Error(
+            `رقم المستلم (${target}) غير مسجل على واتساب أو بصيغة غير صالحة.`
           );
         }
         throw new Error(`فشل الإرسال عبر البوابة (${resp.status}): ${respText.slice(0, 140)}`);
       }
-      if (respJson?.invokeStatus?.status === 'FAIL') {
-        const desc = typeof respJson.invokeStatus.description === 'string' ? respJson.invokeStatus.description : respText;
-        throw new Error(`رفضت البوابة إرسال الرسالة: ${desc.slice(0, 140)}`);
+      if (invokeSt && invokeSt !== 'OK' && invokeSt !== 'SUCCESS') {
+        const desc =
+          typeof respJson?.invokeStatus?.description === 'string'
+            ? respJson.invokeStatus.description
+            : respText;
+        throw new Error(`رفضت البوابة إرسال الرسالة (${invokeSt}): ${desc.slice(0, 140)}`);
+      }
+      if (
+        resolved.isGreenApi &&
+        !respJson?.idMessage &&
+        (typeof respJson?.error === 'string' || typeof respJson?.message === 'string')
+      ) {
+        const rawErr = String(respJson?.error || respJson?.message || respText);
+        throw new Error(`لم يتم تأكيد الإرسال من Green-API: ${rawErr.slice(0, 140)}`);
       }
     } else {
       if (!runtime.sock || runtime.connectionState !== 'connected') {
@@ -1692,15 +1779,18 @@ function getDateDaysAgoCairo(daysAgo: number): string {
   return getCairoDateString(shifted);
 }
 
-function getCurrentCairoWeekKey(): string {
-  const todayStr = getCairoDateString();
-  const [y, m, d] = todayStr.split('-').map(Number);
+function getCairoWeekKeyForDate(dateStr: string): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d));
   const dayNum = dt.getUTCDay() || 7;
   dt.setUTCDate(dt.getUTCDate() + 4 - dayNum);
   const yearStart = new Date(Date.UTC(dt.getUTCFullYear(), 0, 1));
   const weekNo = Math.ceil(((dt.getTime() - yearStart.getTime()) / 86400_000 + 1) / 7);
   return `${dt.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+function getCurrentCairoWeekKey(): string {
+  return getCairoWeekKeyForDate(getCairoDateString());
 }
 
 interface WeeklyReportStudentRow {
@@ -2230,7 +2320,16 @@ export async function sendWeeklyReportsToParents(options?: {
 }> {
   const settings = await getWhatsAppSettings();
   const cairo = getCairoHourMinute();
-  const weekKey = getCurrentCairoWeekKey();
+  const nowDay = getCairoDayOfWeek();
+  const targetDay = Number(settings.weekly_reports_day ?? 5);
+  const targetHour = Number(settings.weekly_reports_hour ?? 18);
+  const isExactScheduledDayReady = nowDay === targetDay && cairo.hour >= targetHour;
+  const isNextDayCatchup = nowDay === (targetDay + 1) % 7;
+  const occurrenceDateStr =
+    !options?.force && isNextDayCatchup && !isExactScheduledDayReady
+      ? getDateDaysAgoCairo(1)
+      : cairo.dateStr;
+  const weekKey = getCairoWeekKeyForDate(occurrenceDateStr);
 
   if (!options?.force) {
     if (!settings.weekly_reports_enabled) {
@@ -2245,18 +2344,6 @@ export async function sendWeeklyReportsToParents(options?: {
         errors: [],
       };
     }
-    const nowDay = getCairoDayOfWeek();
-    const targetDay = Number(settings.weekly_reports_day ?? 5);
-    const targetHour = Number(settings.weekly_reports_hour ?? 18);
-    const isExactScheduledDayReady = nowDay === targetDay && cairo.hour >= targetHour;
-    const isNextDayCatchup =
-      nowDay === (targetDay + 1) % 7 &&
-      settings.last_weekly_report_week_key !== weekKey &&
-      (() => {
-        const updatedMs = Date.parse(String(settings.updated_at || ''));
-        if (!Number.isFinite(updatedMs)) return true;
-        return Date.now() - updatedMs >= 12 * 60 * 60 * 1000;
-      })();
 
     if (!isExactScheduledDayReady && !isNextDayCatchup) {
       return {
@@ -2354,7 +2441,7 @@ export async function sendWeeklyReportsToParents(options?: {
     });
   }
 
-  const BATCH_SIZE = 4;
+  const BATCH_SIZE = 2;
   let fatalGatewayError: string | null = null;
 
   for (let i = 0; i < sendQueue.length; i += BATCH_SIZE) {
@@ -2391,7 +2478,11 @@ export async function sendWeeklyReportsToParents(options?: {
         const errMsg = res.error || 'فشل الإرسال';
         errors.push({ studentName: item.st.full_name, error: errMsg });
         if (
-          errMsg.includes('(466)') ||
+          errMsg.includes('466') ||
+          errMsg.includes('QUOTE_EXCEEDED') ||
+          errMsg.includes('الحد الشهري') ||
+          errMsg.includes('notAuthorized') ||
+          errMsg.includes('غير مربوطة') ||
           errMsg.includes('(401)') ||
           errMsg.includes('(403)') ||
           errMsg.includes('wa.me') ||
@@ -2403,7 +2494,7 @@ export async function sendWeeklyReportsToParents(options?: {
     }
 
     if (i + BATCH_SIZE < sendQueue.length && !fatalGatewayError) {
-      await new Promise((r) => setTimeout(r, 150));
+      await new Promise((r) => setTimeout(r, 320));
     }
   }
 
