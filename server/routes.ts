@@ -4910,7 +4910,11 @@ export function registerRoutes(app: Express): void {
     requireRoles('sheikh', 'team'),
     ah(async (_req, res) => {
       try {
-        const result = await startWhatsAppConnection();
+        await db.run(
+          `UPDATE whatsapp_settings SET connection_mode = 'baileys', updated_at = ? WHERE id = 1`,
+          new Date().toISOString()
+        );
+        const result = await startWhatsAppConnection({ forceFreshSession: true });
         const payload = await getWhatsAppStatusPayload();
         res.json({ ok: true, ...result, ...payload });
       } catch (err) {
@@ -4940,8 +4944,9 @@ export function registerRoutes(app: Express): void {
 
       const useGreenApi =
         body.mode === 'green_api' ||
-        waSettings.connection_mode === 'green_api' ||
-        (isServerlessRuntime() && hasGreenApiCredentials(waSettings));
+        (body.mode !== 'baileys' &&
+          (waSettings.connection_mode === 'green_api' ||
+            (isServerlessRuntime() && hasGreenApiCredentials(waSettings))));
 
       if (useGreenApi) {
         try {
@@ -5002,7 +5007,11 @@ export function registerRoutes(app: Express): void {
       }
 
       try {
-        const result = await startWhatsAppConnection({ pairingPhone: phoneToUse });
+        await db.run(
+          `UPDATE whatsapp_settings SET connection_mode = 'baileys', updated_at = ? WHERE id = 1`,
+          new Date().toISOString()
+        );
+        const result = await startWhatsAppConnection({ pairingPhone: phoneToUse, forceFreshSession: true });
         const payload = await getWhatsAppStatusPayload();
         res.json({ ok: true, mode: 'baileys', ...result, ...payload });
       } catch (err) {

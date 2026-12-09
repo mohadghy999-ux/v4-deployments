@@ -486,6 +486,7 @@ export async function disconnectWhatsApp(wipeAuth = true): Promise<void> {
 
 export async function startWhatsAppConnection(options?: {
   pairingPhone?: string;
+  forceFreshSession?: boolean;
 }): Promise<{ state: ConnectionState; qrCodeDataUrl: string | null; pairingCode: string | null }> {
   if (isServerlessRuntime()) {
     throw new Error(
@@ -498,9 +499,14 @@ export async function startWhatsAppConnection(options?: {
     throw new Error('رقم هاتف الشيخ غير صالح. أدخل الرقم بكود الدولة (مثال: 201012345678 أو 01012345678).');
   }
 
-  // Wipe previous partial auth if starting a fresh QR or pairing flow while not connected
+  // Wipe previous session when explicitly switching numbers/QR or starting a fresh pairing flow
   const authDir = getWaAuthDir();
-  if (options?.pairingPhone && runtime.connectionState !== 'connected') {
+  if (options?.forceFreshSession) {
+    if (runtime.sock && runtime.connectionState === 'connected') {
+      await runtime.sock.logout().catch(() => undefined);
+    }
+    await closeExistingSocket(true);
+  } else if (options?.pairingPhone && runtime.connectionState !== 'connected') {
     await closeExistingSocket(true);
   } else {
     await closeExistingSocket(false);
@@ -509,7 +515,7 @@ export async function startWhatsAppConnection(options?: {
   runtime.manualDisconnect = false;
   runtime.lastError = null;
   runtime.connectionState = 'connecting';
-  if (options?.pairingPhone || !runtime.sock) {
+  if (options?.pairingPhone || options?.forceFreshSession || !runtime.sock) {
     runtime.shouldSendGroupPromptOnConnect = true;
   }
 
@@ -572,7 +578,7 @@ export async function startWhatsAppConnection(options?: {
 
       await db
         .run(
-          `UPDATE whatsapp_settings SET sheikh_phone = ?, updated_at = ? WHERE id = 1`,
+          `UPDATE whatsapp_settings SET connection_mode = 'baileys', sheikh_phone = ?, updated_at = ? WHERE id = 1`,
           phone,
           new Date().toISOString()
         )
@@ -599,7 +605,11 @@ export async function startWhatsAppConnection(options?: {
     if (connection === 'close') {
       const errObj = lastDisconnect?.error as { output?: { statusCode?: number }; message?: string } | undefined;
       const statusCode = errObj?.output?.statusCode;
-      const loggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
+      const loggedOut =
+        statusCode === DisconnectReason.loggedOut ||
+        statusCode === 401 ||
+        statusCode === DisconnectReason.badSession;
+      const restartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
 
       runtime.sock = null;
       runtime.connectedPhone = null;
@@ -613,12 +623,12 @@ export async function startWhatsAppConnection(options?: {
         runtime.lastError = 'تم تسجيل الخروج من جلسة الواتساب. يرجى مسح QR أو إعادة الربط.';
       } else if (!runtime.manualDisconnect) {
         runtime.connectionState = 'disconnected';
-        if (state.creds.registered) {
+        if (state.creds.registered || restartRequired) {
           runtime.reconnectTimer = setTimeout(() => {
             startWhatsAppConnection().catch((e) => {
               runtime.lastError = e instanceof Error ? e.message : String(e);
             });
-          }, 5_000);
+          }, restartRequired ? 500 : 5_000);
         } else {
           runtime.lastError = 'انتهت مهلة الربط أو انقطع الاتصال. حاول مرة أخرى.';
         }
@@ -2632,11 +2642,28 @@ export function initWhatsAppAutoReconnect(): void {
   }
 }
 
-export function startWhatsAppScheduler(): void {
+let schedulerTimer: ReturnType<typeof setInterval> | null = null;
+
+export function startWhatsAppScheduler(beforeEachTick?: () => Promise<void>): void {
   if (waSchedulerStarted || isServerlessRuntime()) return;
   waSchedulerStarted = true;
   initWhatsAppAutoReconnect();
-  setInterval(() => {
-    runDueWhatsAppJobs().catch(() => undefined);
+  const runTick = async () => {
+    if (beforeEachTick) {
+      await beforeEachTick().catch(() => undefined);
+    }
+    await runDueWhatsAppJobs().catch(() => undefined);
+  };
+  void runTick();
+  schedulerTimer = setInterval(() => {
+    void runTick();
   }, 30_000);
+}
+
+export function stopWhatsAppScheduler(): void {
+  if (schedulerTimer) {
+    clearInterval(schedulerTimer);
+    schedulerTimer = null;
+  }
+  waSchedulerStarted = false;
 }

@@ -31,6 +31,16 @@ export function createApiApp(): Express {
     next();
   });
 
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      status: 'healthy',
+      runtime: process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME ? 'serverless' : 'dedicated',
+      uptimeSeconds: Math.round(process.uptime()),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
   app.use((_req, _res, next) => {
     ensureAppInitialized().then(() => next(), next);
   });

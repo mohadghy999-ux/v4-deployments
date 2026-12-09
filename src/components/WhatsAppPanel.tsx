@@ -275,7 +275,10 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
         { method: 'POST' }
       );
       setStatusData(res);
-      setNotice('تم بدء جلسة الربط — امسح رمز QR من تطبيق واتساب > الأجهزة المرتبطة.');
+      setConnectionMode('baileys');
+      setGreenApiQrDataUrl(null);
+      setGreenApiPairingCode(null);
+      setNotice('تم بدء جلسة الربط المباشر — امسح رمز QR من تطبيق واتساب > الأجهزة المرتبطة.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر توليد رمز QR.');
     } finally {
@@ -306,10 +309,16 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
     setError(null);
     setNotice(null);
     try {
+      const hasGreenInputs = Boolean(
+        greenApiUrl.trim() &&
+          greenApiInstanceId.trim() &&
+          (greenApiToken.trim() || statusData?.settings.hasGreenApiToken)
+      );
       const useGreenApi =
         connectionMode === 'green_api' ||
-        statusData?.settings.connection_mode === 'green_api' ||
-        Boolean(greenApiUrl.trim() && greenApiInstanceId.trim() && (greenApiToken.trim() || statusData?.settings.hasGreenApiToken));
+        (Boolean(runtime?.serverless) &&
+          connectionMode !== 'baileys' &&
+          (statusData?.settings.connection_mode === 'green_api' || hasGreenInputs));
 
       const res = await apiRequest<
         WhatsAppStatusPayload & {
@@ -322,9 +331,9 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
         method: 'POST',
         body: JSON.stringify({
           phone: pairingPhone,
+          mode: useGreenApi ? 'green_api' : 'baileys',
           ...(useGreenApi
             ? {
-                mode: 'green_api',
                 green_api_url: greenApiUrl.trim(),
                 green_api_instance_id: greenApiInstanceId.trim(),
                 ...(greenApiToken.trim() ? { green_api_token: greenApiToken.trim() } : {}),
@@ -347,15 +356,18 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
         }
         onChanged?.();
       } else {
+        setConnectionMode('baileys');
+        setGreenApiQrDataUrl(null);
+        setGreenApiPairingCode(null);
         const code = res.runtime?.pairingCode;
         if (code) {
           await copyPairingCode(code);
           openMobileWhatsApp();
           setNotice(
-            'تم توليد كود الربط ونسخه تلقائياً! سيصلك إشعار من واتساب على الموبايل — اضغط «ربط» وأدخل الكود، وبعدها ستصلك رسالة على الواتساب لاختيار جروب الطلاب.'
+            'تم توليد كود الربط المباشر ونسخه تلقائياً! سيصلك إشعار من واتساب على الموبايل — اضغط «ربط» وأدخل الكود، وبعدها ستصلك رسالة على الواتساب لاختيار جروب الطلاب.'
           );
         } else {
-          setNotice('تم بدء الربط — يرجى المتابعة في تطبيق واتساب على الهاتف.');
+          setNotice('تم بدء الربط المباشر — يرجى المتابعة في تطبيق واتساب على الهاتف.');
         }
       }
     } catch (err) {
@@ -964,7 +976,8 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
   }
 
   const runtime = statusData?.runtime;
-  const savedMode = statusData?.settings.connection_mode || 'wa_me';
+  const isDedicatedServer = runtime ? !runtime.serverless : false;
+  const savedMode = statusData?.settings.connection_mode || (isDedicatedServer ? 'baileys' : 'wa_me');
   const isWaMeActive = savedMode === 'wa_me';
   const connState = runtime?.connectionState || 'disconnected';
   const isConnected = connState === 'connected';
@@ -986,124 +999,8 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
   const activeStudentsCount =
     statusData?.parentStats?.totalActiveStudents ?? students.filter((s) => s.status === 'active').length;
 
-  return (
+  const cloudGatewayCards = (
     <div className="space-y-6">
-      {/* Header & Connection Summary */}
-      <div className="rounded-3xl border border-slate-100 bg-white p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)]">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div
-              className={`flex h-12 w-12 items-center justify-center rounded-2xl ${
-                isConnected || isWaMeActive ? 'bg-emerald-100 text-emerald-700' : 'bg-sky-50 text-[#0096D6]'
-              }`}
-            >
-              <MessageCircle className="h-6 w-6" />
-            </div>
-            <div>
-              <h2 className="text-lg font-extrabold text-slate-900">
-                ربط واتساب فضيلة الشيخ والتقارير السريعة والتلقائية
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                إرسال قائمة الغياب اليومي وتقارير الطلاب الأسبوعية عبر رابط واتساب المباشر (wa.me) مجاناً أو عبر الربط الآلي.
-              </p>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <span
-              className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-extrabold ${
-                isConnected || isWaMeActive
-                  ? 'bg-emerald-100 text-emerald-800'
-                  : savedMode === 'green_api' &&
-                    statusData?.settings.green_api_url &&
-                    statusData?.settings.green_api_instance_id &&
-                    statusData?.settings.hasGreenApiToken
-                  ? 'bg-emerald-100 text-emerald-800'
-                  : savedMode === 'webhook' && statusData?.settings.webhook_url
-                  ? 'bg-sky-100 text-sky-800'
-                  : connState === 'qr_ready' || connState === 'pairing_ready' || connState === 'connecting'
-                  ? 'bg-amber-100 text-amber-800'
-                  : 'bg-slate-100 text-slate-600'
-              }`}
-            >
-              {isWaMeActive ? (
-                <>
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  وضع الإرسال السريع (wa.me) نشط ومجاني
-                </>
-              ) : savedMode === 'green_api' &&
-                statusData?.settings.green_api_url &&
-                statusData?.settings.green_api_instance_id &&
-                statusData?.settings.hasGreenApiToken ? (
-                <>
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  بوابة Green-API مفعلة
-                  {greenApiState === 'authorized' ? ' (متصلة)' : ''}
-                </>
-              ) : isConnected ? (
-                <>
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  متصل ({runtime?.connectedName || runtime?.connectedPhone || 'واتساب الشيخ'})
-                </>
-              ) : savedMode === 'webhook' && statusData?.settings.webhook_url ? (
-                <>
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  بوابة Webhook مفعلة
-                </>
-              ) : connState === 'qr_ready' ? (
-                'بانتظار مسح رمز QR'
-              ) : connState === 'pairing_ready' ? (
-                'بانتظار إدخال كود الربط'
-              ) : connState === 'connecting' ? (
-                'جاري الاتصال...'
-              ) : (
-                'غير متصل بعد'
-              )}
-            </span>
-            <button
-              type="button"
-              onClick={() => loadStatus(false)}
-              className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              تحديث الحالة
-            </button>
-          </div>
-        </div>
-
-        {notice && (
-          <div className="mt-4 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-bold text-emerald-900">
-            {notice}
-          </div>
-        )}
-        {error && (
-          <div className="mt-4 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-bold text-rose-800">
-            {error}
-          </div>
-        )}
-        {runtime?.lastError && !error && !isWaMeActive && (
-          <div className="mt-4 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-semibold text-amber-900">
-            تنبيه الاتصال: {runtime.lastError}
-          </div>
-        )}
-        {isWaMeActive && hasSavedGreenCreds && (
-          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950">
-            <div className="font-bold leading-relaxed">
-              بيانات بوابة Green-API محفوظة، لكن وضع الإرسال ما زال مضبوطاً على (wa.me) ولذلك لن يعمل الإرسال التلقائي بالجدولة حتى تفعّل بوابة Green-API.
-            </div>
-            <button
-              type="button"
-              disabled={actionLoading === 'green_save'}
-              onClick={() => void handleSaveGreenApi()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-emerald-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
-            >
-              <CheckCircle2 className="h-3.5 w-3.5" />
-              تفعيل Green-API للإرسال التلقائي الآن
-            </button>
-          </div>
-        )}
-      </div>
-
       {/* Free Direct wa.me Mode Highlight Card (Works on Vercel Serverless) */}
       <div className="rounded-3xl border border-emerald-200 bg-gradient-to-l from-emerald-50/80 via-white to-sky-50/60 p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)] space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-4">
@@ -1394,6 +1291,137 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
           </div>
         )}
       </div>
+    </div>
+  );
+
+  return (
+    <div className="space-y-6">
+      {/* Header & Connection Summary */}
+      <div className="rounded-3xl border border-slate-100 bg-white p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)]">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div
+              className={`flex h-12 w-12 items-center justify-center rounded-2xl ${
+                isConnected || isWaMeActive ? 'bg-emerald-100 text-emerald-700' : 'bg-sky-50 text-[#0096D6]'
+              }`}
+            >
+              <MessageCircle className="h-6 w-6" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-lg font-extrabold text-slate-900">
+                  ربط واتساب فضيلة الشيخ والتقارير السريعة والتلقائية
+                </h2>
+                {isDedicatedServer && (
+                  <span className="rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[11px] font-extrabold text-emerald-800">
+                    سيرفر خاص متواصل · واتساب مدمج 100% بدون بوابات خارجية
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {isDedicatedServer
+                  ? 'اربط رقم فضيلة الشيخ مباشرة من داخل المنصة (كود ربط أو QR) وسيعمل الإرسال التلقائي للغياب اليومي وتقارير أولياء الأمور الأسبوعية ذاتياً على مدار 24 ساعة.'
+                  : 'إرسال قائمة الغياب اليومي وتقارير الطلاب الأسبوعية عبر رابط واتساب المباشر (wa.me) مجاناً أو عبر الربط الآلي.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-extrabold ${
+                isConnected || isWaMeActive
+                  ? 'bg-emerald-100 text-emerald-800'
+                  : savedMode === 'green_api' &&
+                    statusData?.settings.green_api_url &&
+                    statusData?.settings.green_api_instance_id &&
+                    statusData?.settings.hasGreenApiToken
+                  ? 'bg-emerald-100 text-emerald-800'
+                  : savedMode === 'webhook' && statusData?.settings.webhook_url
+                  ? 'bg-sky-100 text-sky-800'
+                  : connState === 'qr_ready' || connState === 'pairing_ready' || connState === 'connecting'
+                  ? 'bg-amber-100 text-amber-800'
+                  : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              {isWaMeActive ? (
+                <>
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  وضع الإرسال السريع (wa.me) نشط ومجاني
+                </>
+              ) : savedMode === 'green_api' &&
+                statusData?.settings.green_api_url &&
+                statusData?.settings.green_api_instance_id &&
+                statusData?.settings.hasGreenApiToken ? (
+                <>
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  بوابة Green-API مفعلة
+                  {greenApiState === 'authorized' ? ' (متصلة)' : ''}
+                </>
+              ) : isConnected ? (
+                <>
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  متصل ({runtime?.connectedName || runtime?.connectedPhone || 'واتساب الشيخ'})
+                </>
+              ) : savedMode === 'webhook' && statusData?.settings.webhook_url ? (
+                <>
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  بوابة Webhook مفعلة
+                </>
+              ) : connState === 'qr_ready' ? (
+                'بانتظار مسح رمز QR'
+              ) : connState === 'pairing_ready' ? (
+                'بانتظار إدخال كود الربط'
+              ) : connState === 'connecting' ? (
+                'جاري الاتصال...'
+              ) : (
+                'غير متصل بعد'
+              )}
+            </span>
+            <button
+              type="button"
+              onClick={() => loadStatus(false)}
+              className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              تحديث الحالة
+            </button>
+          </div>
+        </div>
+
+        {notice && (
+          <div className="mt-4 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-bold text-emerald-900">
+            {notice}
+          </div>
+        )}
+        {error && (
+          <div className="mt-4 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-bold text-rose-800">
+            {error}
+          </div>
+        )}
+        {runtime?.lastError && !error && !isWaMeActive && (
+          <div className="mt-4 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-semibold text-amber-900">
+            تنبيه الاتصال: {runtime.lastError}
+          </div>
+        )}
+        {isWaMeActive && hasSavedGreenCreds && (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+            <div className="font-bold leading-relaxed">
+              بيانات بوابة Green-API محفوظة، لكن وضع الإرسال ما زال مضبوطاً على (wa.me) ولذلك لن يعمل الإرسال التلقائي بالجدولة حتى تفعّل بوابة Green-API.
+            </div>
+            <button
+              type="button"
+              disabled={actionLoading === 'green_save'}
+              onClick={() => void handleSaveGreenApi()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-emerald-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              تفعيل Green-API للإرسال التلقائي الآن
+            </button>
+          </div>
+        )}
+      </div>
+
+      {!isDedicatedServer && cloudGatewayCards}
 
       {/* Step 1: Link Sheikh WhatsApp */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
@@ -1855,6 +1883,17 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
               وضع الإرسال المعتمد
             </div>
             <div className="flex flex-wrap gap-3">
+              {isDedicatedServer && (
+                <label className="flex items-center gap-1.5 cursor-pointer font-bold text-emerald-800">
+                  <input
+                    type="radio"
+                    name="waMode"
+                    checked={connectionMode === 'baileys'}
+                    onChange={() => setConnectionMode('baileys')}
+                  />
+                  ربط مباشر مدمج داخل السيرفر (Baileys — مجاني 100% وموصى به)
+                </label>
+              )}
               <label className="flex items-center gap-1.5 cursor-pointer font-bold text-emerald-800">
                 <input
                   type="radio"
@@ -1862,8 +1901,19 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
                   checked={connectionMode === 'wa_me'}
                   onChange={() => setConnectionMode('wa_me')}
                 />
-                الإرسال السريع المباشر (wa.me — مجاني لـ Vercel)
+                الإرسال السريع المباشر (wa.me — يدوي مجاني)
               </label>
+              {!isDedicatedServer && (
+                <label className="flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="waMode"
+                    checked={connectionMode === 'baileys'}
+                    onChange={() => setConnectionMode('baileys')}
+                  />
+                  ربط مباشر Baileys (QR / رقم الهاتف)
+                </label>
+              )}
               <label className="flex items-center gap-1.5 cursor-pointer font-bold text-[#0086BA]">
                 <input
                   type="radio"
@@ -1871,16 +1921,7 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
                   checked={connectionMode === 'green_api'}
                   onChange={() => setConnectionMode('green_api')}
                 />
-                بوابة Green-API (إرسال آلي وجدولة عبر السحابة)
-              </label>
-              <label className="flex items-center gap-1.5 cursor-pointer">
-                <input
-                  type="radio"
-                  name="waMode"
-                  checked={connectionMode === 'baileys'}
-                  onChange={() => setConnectionMode('baileys')}
-                />
-                ربط مباشر Baileys (QR / رقم الهاتف)
+                بوابة Green-API (اختياري)
               </label>
               <label className="flex items-center gap-1.5 cursor-pointer">
                 <input
@@ -2344,6 +2385,15 @@ export const WhatsAppPanel: React.FC<WhatsAppPanelProps> = ({
           )}
         </div>
       </div>
+
+      {isDedicatedServer && (
+        <details className="rounded-3xl border border-slate-200 bg-slate-50/70 p-4 shadow-[0_4px_20px_-10px_rgba(15,23,42,0.04)]">
+          <summary className="cursor-pointer select-none text-xs font-extrabold text-slate-700 hover:text-slate-900">
+            بوابات استضافة سحابية إضافية (Vercel / Green-API / wa.me) — غير مطلوبة على السيرفر الخاص
+          </summary>
+          <div className="mt-4">{cloudGatewayCards}</div>
+        </details>
+      )}
     </div>
   );
 };

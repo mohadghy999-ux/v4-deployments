@@ -1,0 +1,29 @@
+services:
+  emara-platform:
+    build: .
+    container_name: emara-platform
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3000}:3000"
+    volumes:
+      - ./data:/app/data
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      SQLITE_DATA_DIR: /app/data
+      APP_URL: ${APP_URL:-}
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      TEAM_ACCESS_CODE: ${TEAM_ACCESS_CODE:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

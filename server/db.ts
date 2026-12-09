@@ -233,6 +233,8 @@ function getSqlite(): Database.Database {
       const dbPath = path.join(dataDir, 'platform.db');
       sqliteInstance = new BetterSqlite(dbPath);
       sqliteInstance.pragma('journal_mode = WAL');
+      sqliteInstance.pragma('synchronous = NORMAL');
+      sqliteInstance.pragma('busy_timeout = 5000');
       sqliteInstance.pragma('foreign_keys = ON');
     } catch (err) {
       throw new Error(
@@ -242,6 +244,22 @@ function getSqlite(): Database.Database {
     }
   }
   return sqliteInstance;
+}
+
+export async function closeDatabase(): Promise<void> {
+  if (globalThis.__emaraPgPool) {
+    await globalThis.__emaraPgPool.end().catch(() => undefined);
+    globalThis.__emaraPgPool = undefined;
+  }
+  if (sqliteInstance) {
+    try {
+      sqliteInstance.pragma('wal_checkpoint(TRUNCATE)');
+      sqliteInstance.close();
+    } catch {
+      // Ignore close error on shutdown
+    }
+    sqliteInstance = null;
+  }
 }
 
 function makePgClient(queryable: pg.Pool | pg.PoolClient): DbClient {
